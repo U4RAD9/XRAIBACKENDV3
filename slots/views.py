@@ -3,6 +3,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
+from webportal_core.permissions import IsAdminOrReadOnly
 
 from .models import SlotMaster
 from .serializers import SlotMasterSerializer
@@ -10,6 +11,7 @@ from .serializers import SlotMasterSerializer
 class SlotMasterViewSet(viewsets.ModelViewSet):
     queryset = SlotMaster.objects.all()
     serializer_class = SlotMasterSerializer
+    permission_classes = [IsAdminOrReadOnly]
 
 @api_view(['GET'])
 @permission_classes([AllowAny])

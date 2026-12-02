@@ -73,6 +73,25 @@ class SlotBookingMasterViewSet(viewsets.ModelViewSet):
                 return queryset.filter(user_id=logged_in_user_id)
             return queryset.none()
 
+    def _require_admin_mutation(self):
+        from rest_framework.exceptions import PermissionDenied
+        user_info = getattr(self.request, 'user_info', {})
+        user_type = str(user_info.get('UserType', '')).strip().lower()
+        if user_type not in ['admin', 'superadmin', 'technician admin', 'technician_admin']:
+            raise PermissionDenied("Administrator privileges required to modify booking records directly.")
+
+    def perform_create(self, serializer):
+        self._require_admin_mutation()
+        serializer.save()
+
+    def perform_update(self, serializer):
+        self._require_admin_mutation()
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        self._require_admin_mutation()
+        instance.delete()
+
 class SlotBookingDetailsViewSet(viewsets.ModelViewSet):
     queryset = SlotBookingDetails.objects.all().order_by('-slot_booking_det_id')
     serializer_class = SlotBookingDetailsSerializer
@@ -97,6 +116,25 @@ class SlotBookingDetailsViewSet(viewsets.ModelViewSet):
             if logged_in_user_id:
                 return queryset.filter(slot_booking__user_id=logged_in_user_id)
             return queryset.none()
+
+    def _require_admin_mutation(self):
+        from rest_framework.exceptions import PermissionDenied
+        user_info = getattr(self.request, 'user_info', {})
+        user_type = str(user_info.get('UserType', '')).strip().lower()
+        if user_type not in ['admin', 'superadmin', 'technician admin', 'technician_admin']:
+            raise PermissionDenied("Administrator privileges required to modify booking service details directly.")
+
+    def perform_create(self, serializer):
+        self._require_admin_mutation()
+        serializer.save()
+
+    def perform_update(self, serializer):
+        self._require_admin_mutation()
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        self._require_admin_mutation()
+        instance.delete()
 
 @api_view(['GET'])
 @permission_classes([AllowAny])
@@ -128,28 +166,49 @@ def get_price(request):
     return Response({"Price": price}, status=status.HTTP_200_OK)
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
 def save_booking(request):
     try:
+        from django.utils.html import strip_tags
         data = request.data
+        user_info = getattr(request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        logged_in_user_id = user_info.get('UserID')
+
+        if not logged_in_user_id:
+            return Response({"Success": False, "Message": "Authentication required to create a booking."}, status=status.HTTP_401_UNAUTHORIZED)
+
         user_id = data.get('user_id')
+        # If logged in as patient or partner, strictly bind to caller's verified user account
+        if u_type not in ['admin', 'superadmin', 'technician admin', 'technician_admin']:
+            user_id = logged_in_user_id
+
         location_id = data.get('location_id')
         patient_id = data.get('patient_id')
         date = data.get('date')
         slot_id = data.get('slot_id')
-        address = data.get('address')
+        address = strip_tags(str(data.get('address') or '')).strip() if data.get('address') is not None else None
         amount = data.get('amount')
         
         payment_method = data.get('payment_method')
-        payment_status = data.get('payment_status', 'Pending')
+        # Server-side enforcement: Customer bookings must always initialize with 'Pending' payment status
+        if u_type in ['admin', 'superadmin']:
+            payment_status = data.get('payment_status', 'Pending')
+        else:
+            payment_status = 'Pending'
+
         services = data.get('services', [])
-        consent_given = data.get('consent_given', False)
+        consent_given = bool(data.get('consent_given', False))
         
-        # Calculate amount if not provided
+        # Calculate amount if not provided and reject negative totals/prices
         if not amount and services:
-            amount = sum([float(s.get('price') or 0) for s in services])
+            amount = sum([max(0.0, float(s.get('price') or 0)) for s in services])
+
+        if amount is not None and float(amount) < 0:
+            return Response({"Success": False, "Message": "Booking amount cannot be negative."}, status=status.HTTP_400_BAD_REQUEST)
             
         gross_amount = data.get('gross_amount', amount)
+        if gross_amount is not None and float(gross_amount) < 0:
+            return Response({"Success": False, "Message": "Gross amount cannot be negative."}, status=status.HTTP_400_BAD_REQUEST)
 
         from users.models import User
         from patients.models import Patient
@@ -159,6 +218,12 @@ def save_booking(request):
 
         user = User.objects.get(id=user_id) if user_id else None
         patient = Patient.objects.get(patient_id=patient_id) if patient_id else None
+
+        # Cross-patient IDOR protection: Non-admins may only book for their own linked patients
+        if patient and u_type not in ['admin', 'superadmin', 'technician admin', 'technician_admin']:
+            if patient.user_id != logged_in_user_id:
+                return Response({"Success": False, "Message": "Access denied. You cannot create bookings for another user's patient."}, status=status.HTTP_403_FORBIDDEN)
+
         location = Location.objects.get(location_id=location_id) if location_id else None
         slot = SlotMaster.objects.get(slot_id=slot_id) if slot_id else None
 
@@ -184,7 +249,7 @@ def save_booking(request):
 
         for svc_data in services:
             service_id = svc_data.get('service_id')
-            price = svc_data.get('price') or 0
+            price = max(0, int(float(svc_data.get('price') or 0)))
             service_obj = Service.objects.get(service_id=service_id) if service_id else None
             if service_obj:
                 SlotBookingDetails.objects.create(
@@ -251,23 +316,33 @@ def get_patient_bookings(request):
     return Response({"Success": True, "Bookings": data}, status=status.HTTP_200_OK)
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def get_last_booking(request):
     patient_id = request.query_params.get('patient_id')
     if not patient_id:
         return Response({"Success": False, "Message": "patient_id is required"}, status=status.HTTP_400_BAD_REQUEST)
-    
-    last_booking = SlotBookingMaster.objects.filter(patient_id=patient_id).order_by('-created_date').first()
-    if not last_booking:
-        return Response({"Success": False, "Message": "No booking found"}, status=status.HTTP_404_NOT_FOUND)
 
     user_info = getattr(request, 'user_info', {})
     token_user_type = str(user_info.get('UserType', '')).strip().lower()
     token_user_id = user_info.get('UserID')
 
-    if token_user_type in ['patient', 'partner'] and token_user_id:
+    if not token_user_id:
+        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    last_booking = SlotBookingMaster.objects.filter(patient_id=patient_id).order_by('-created_date').first()
+    if not last_booking:
+        return Response({"Success": False, "Message": "No booking found"}, status=status.HTTP_404_NOT_FOUND)
+
+    admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin', 'doctor']
+    if token_user_type in admin_roles:
+        pass
+    elif token_user_type in ['patient', 'partner']:
         if last_booking.user_id != token_user_id and (not last_booking.patient or last_booking.patient.user_id != token_user_id):
             return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+    elif token_user_type == 'technician':
+        if last_booking.service_provider_id != token_user_id:
+            return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+    else:
+        return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
         
     services = []
     details = SlotBookingDetails.objects.filter(slot_booking=last_booking)
@@ -343,8 +418,13 @@ def get_last_booking(request):
 #     return Response({"Success": True, "result": data}, status=status.HTTP_200_OK)
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def get_all_bookings(request):
+    user_info = getattr(request, 'user_info', {})
+    user_type = str(user_info.get('UserType', '')).strip().lower()
+    logged_in_user_id = user_info.get('UserID')
+    if not logged_in_user_id:
+        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
     date = request.query_params.get('date')
     status_filter = request.query_params.get('status')
     search = request.query_params.get('search')
@@ -364,9 +444,6 @@ def get_all_bookings(request):
     )
 
     # Role-based scoping: non-admins can only see their own records
-    user_info = getattr(request, 'user_info', {})
-    user_type = str(user_info.get('UserType', '')).strip().lower()
-    logged_in_user_id = user_info.get('UserID')
 
     if user_type in ['partner', 'patient']:
         if logged_in_user_id:
@@ -496,7 +573,6 @@ def get_all_bookings(request):
     return paginator.get_paginated_response(data)
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def get_booking_details(request, id):
     try:
         b = SlotBookingMaster.objects.get(slot_booking_id=id)
@@ -505,12 +581,20 @@ def get_booking_details(request, id):
         token_user_type = str(user_info.get('UserType', '')).strip().lower()
         token_user_id = user_info.get('UserID')
 
-        if token_user_type in ['patient', 'partner'] and token_user_id:
+        if not token_user_id:
+            return Response({"Success": False, "Message": "Authentication required to view booking details."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin', 'consultant admin', 'consultant_admin', 'consultant']
+        if token_user_type in admin_roles:
+            pass
+        elif token_user_type in ['patient', 'partner']:
             if b.user_id != token_user_id and (not b.patient or b.patient.user_id != token_user_id):
                 return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
-        elif token_user_type == 'technician' and token_user_id:
+        elif token_user_type == 'technician':
             if b.service_provider_id != token_user_id:
                 return Response({"Success": False, "Message": "Access denied to unassigned booking."}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
         
         services = []
         details = SlotBookingDetails.objects.filter(slot_booking=b)
@@ -576,10 +660,29 @@ from django.utils.timezone import localtime
 from django.core.files.storage import FileSystemStorage
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
 def upload_booking_file(request, id):
     try:
         detail = SlotBookingDetails.objects.get(slot_booking_det_id=id)
+        booking = detail.slot_booking
+        user_info = getattr(request, 'user_info', {})
+        token_user_type = str(user_info.get('UserType', '')).strip().lower()
+        token_user_id = user_info.get('UserID')
+
+        if not token_user_id:
+            return Response({"Success": False, "Message": "Authentication required to upload files."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin']
+        if token_user_type in admin_roles:
+            pass
+        elif token_user_type == 'technician':
+            if booking.service_provider_id != token_user_id:
+                return Response({"Success": False, "Message": "Access denied. You can only upload files for your assigned bookings."}, status=status.HTTP_403_FORBIDDEN)
+        elif token_user_type in ['patient', 'partner']:
+            if booking.user_id != token_user_id and (not booking.patient or booking.patient.user_id != token_user_id):
+                return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
         file_obj = request.FILES.get('file')
         file_type = request.data.get('type') # 'Service' or 'Report'
         
@@ -606,8 +709,11 @@ def upload_booking_file(request, id):
         return Response({"Success": False, "Message": "Upload failed."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
 def create_order(request):
+    user_info = getattr(request, 'user_info', {})
+    if not user_info.get('UserID'):
+        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
     amount = request.data.get('amount')
     currency = 'INR'
     
@@ -623,28 +729,35 @@ def create_order(request):
         return Response({"error": str(e)}, status=status.HTTP_400_OK)
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
 def verify_payment(request):
+    user_info = getattr(request, 'user_info', {})
+    if not user_info.get('UserID'):
+        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
     razorpay_payment_id = request.data.get('razorpay_payment_id')
     razorpay_order_id = request.data.get('razorpay_order_id')
     razorpay_signature = request.data.get('razorpay_signature')
     return Response({"status": "success", "PaymentID": razorpay_payment_id}, status=status.HTTP_200_OK)
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def get_dashboard_stats(request):
     try:
+        user_info = getattr(request, 'user_info', {})
+        user_type = str(user_info.get('UserType', '')).strip().lower()
+        logged_in_user_id = user_info.get('UserID')
+
+        if not logged_in_user_id:
+            return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        if user_type not in ['admin', 'superadmin', 'technician admin', 'technician_admin', 'partner']:
+            return Response({"Success": False, "Message": "Access denied to dashboard statistics."}, status=status.HTTP_403_FORBIDDEN)
+
         from_date = request.query_params.get('FromDate')
         to_date = request.query_params.get('ToDate')
         
         query = SlotBookingMaster.objects.all()
 
-        # Partner filtering logic
-        user_info = getattr(request, 'user_info', {})
-        user_type = user_info.get('UserType', '').lower()
-        logged_in_user_id = user_info.get('UserID')
-
-        if user_type == 'partner' and logged_in_user_id:
+        if user_type == 'partner':
             query = query.filter(user_id=logged_in_user_id)
         
         if from_date and to_date:
@@ -667,10 +780,28 @@ def get_dashboard_stats(request):
     except Exception as e:
         return Response({"Success": False, "Message": str(e)}, status=status.HTTP_200_OK)
 @api_view(['POST'])
-@permission_classes([AllowAny])
 def upload_prescription_file(request, id):
     try:
         booking = SlotBookingMaster.objects.get(slot_booking_id=id)
+        user_info = getattr(request, 'user_info', {})
+        token_user_type = str(user_info.get('UserType', '')).strip().lower()
+        token_user_id = user_info.get('UserID')
+
+        if not token_user_id:
+            return Response({"Success": False, "Message": "Authentication required to upload prescriptions."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin']
+        if token_user_type in admin_roles:
+            pass
+        elif token_user_type in ['patient', 'partner']:
+            if booking.user_id != token_user_id and (not booking.patient or booking.patient.user_id != token_user_id):
+                return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+        elif token_user_type == 'technician':
+            if booking.service_provider_id != token_user_id:
+                return Response({"Success": False, "Message": "Access denied to unassigned booking."}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
         file_obj = request.FILES.get('file')
         if not file_obj:
             return Response({'Success': False, 'Message': 'File missing'}, status=status.HTTP_400_BAD_REQUEST)
@@ -694,10 +825,28 @@ def upload_prescription_file(request, id):
         return Response({'Success': False, 'Message': 'Upload failed.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
 def upload_image_file(request, id):
     try:
         booking = SlotBookingMaster.objects.get(slot_booking_id=id)
+        user_info = getattr(request, 'user_info', {})
+        token_user_type = str(user_info.get('UserType', '')).strip().lower()
+        token_user_id = user_info.get('UserID')
+
+        if not token_user_id:
+            return Response({"Success": False, "Message": "Authentication required to upload photos."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin']
+        if token_user_type in admin_roles:
+            pass
+        elif token_user_type in ['patient', 'partner']:
+            if booking.user_id != token_user_id and (not booking.patient or booking.patient.user_id != token_user_id):
+                return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+        elif token_user_type == 'technician':
+            if booking.service_provider_id != token_user_id:
+                return Response({"Success": False, "Message": "Access denied to unassigned booking."}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
         file_obj = request.FILES.get('file')
         if not file_obj:
             return Response({'Success': False, 'Message': 'File missing'}, status=status.HTTP_400_BAD_REQUEST)
@@ -715,35 +864,71 @@ def upload_image_file(request, id):
         return Response({'Success': False, 'Message': 'Upload failed.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['POST', 'PATCH'])
-@permission_classes([AllowAny])
 def update_booking_status(request, id):
     try:
         booking = SlotBookingMaster.objects.get(slot_booking_id=id)
-        booking.status = 'Completed'
+        user_info = getattr(request, 'user_info', {})
+        token_user_type = str(user_info.get('UserType', '')).strip().lower()
+        token_user_id = user_info.get('UserID')
+
+        if not token_user_id:
+            return Response({"Success": False, "Message": "Authentication required to update booking status."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin']
+        if token_user_type in admin_roles:
+            pass
+        elif token_user_type == 'technician' and booking.service_provider_id == token_user_id:
+            pass
+        else:
+            return Response({'Success': False, 'Message': 'Access denied. You cannot modify the status of this booking.'}, status=status.HTTP_403_FORBIDDEN)
+
+        new_status = request.data.get('status', 'Completed')
+        booking.status = new_status
         booking.save()
-        return Response({'Success': True, 'Message': 'Status updated to Completed'}, status=status.HTTP_200_OK)
+        return Response({'Success': True, 'Message': f'Status updated to {new_status}'}, status=status.HTTP_200_OK)
     except SlotBookingMaster.DoesNotExist:
         return Response({'Success': False, 'Message': 'Booking not found'}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
         return Response({'Success': False, 'Message': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['POST', 'PATCH'])
-@permission_classes([AllowAny])
 def update_payment_status(request, id):
     try:
+        user_info = getattr(request, 'user_info', {})
+        token_user_type = str(user_info.get('UserType', '')).strip().lower()
+        
+        # Payment status modification is strictly restricted to Administrators (BOLA / IDOR protection)
+        if token_user_type not in ['admin', 'superadmin']:
+            return Response({'Success': False, 'Message': 'Unauthorized. Administrator access required to modify payment status.'}, status=status.HTTP_403_FORBIDDEN)
+
         booking = SlotBookingMaster.objects.get(slot_booking_id=id)
-        booking.payment_status = 'Paid'
+        payment_status_val = request.data.get('payment_status', 'Paid')
+        booking.payment_status = payment_status_val
         booking.save()
-        return Response({'Success': True, 'Message': 'Payment status updated to Paid'}, status=status.HTTP_200_OK)
+        return Response({'Success': True, 'Message': f'Payment status updated to {payment_status_val}'}, status=status.HTTP_200_OK)
     except SlotBookingMaster.DoesNotExist:
         return Response({'Success': False, 'Message': 'Booking not found'}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
         return Response({'Success': False, 'Message': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def get_technician_bookings(request):
-    technician_id = request.query_params.get('technician_id')
+    user_info = getattr(request, 'user_info', {})
+    token_user_type = str(user_info.get('UserType', '')).strip().lower()
+    token_user_id = user_info.get('UserID')
+
+    if not token_user_id:
+        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin']
+    if token_user_type in admin_roles:
+        technician_id = request.query_params.get('technician_id') or token_user_id
+    elif token_user_type == 'technician':
+        # Enforce that a technician can ONLY see their own bookings (prevents cross-technician data leaks)
+        technician_id = token_user_id
+    else:
+        return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
     if not technician_id:
         return Response({"Success": False, "Message": "technician_id is required"}, status=status.HTTP_400_BAD_REQUEST)
     
@@ -812,27 +997,51 @@ def get_technician_bookings(request):
     }, status=status.HTTP_200_OK)
 
 @api_view(['POST', 'PATCH'])
-@permission_classes([AllowAny])
 def update_booking(request):
     try:
         from services.models import Service
         from locations.models import Location
         from slots.models import SlotMaster
+        from django.utils.html import strip_tags
+
+        user_info = getattr(request, 'user_info', {})
+        token_user_type = str(user_info.get('UserType', '')).strip().lower()
+        token_user_id = user_info.get('UserID')
+
+        if not token_user_id:
+            return Response({"Success": False, "Message": "Authentication required to update booking."}, status=status.HTTP_401_UNAUTHORIZED)
+
         data = request.data
         booking_id = data.get('booking_id')
         if not booking_id:
             return Response({"Success": False, "Message": "booking_id is required"}, status=status.HTTP_400_BAD_REQUEST)
 
         booking = SlotBookingMaster.objects.get(slot_booking_id=booking_id)
+
+        # Object-level BOLA / IDOR check
+        admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin']
+        if token_user_type in admin_roles:
+            pass
+        elif token_user_type == 'technician':
+            if booking.service_provider_id != token_user_id:
+                return Response({"Success": False, "Message": "Access denied to unassigned booking."}, status=status.HTTP_403_FORBIDDEN)
+        elif token_user_type in ['patient', 'partner']:
+            if booking.user_id != token_user_id and (not booking.patient or booking.patient.user_id != token_user_id):
+                return Response({"Success": False, "Message": "Access denied. You do not own this booking."}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
         
         payment_method = data.get('payment_method', booking.payment_method)
         services = data.get('services')
         
         amount = data.get('amount')
         if not amount and services:
-            amount = sum([float(s.get('price') or 0) for s in services])
+            amount = sum([max(0.0, float(s.get('price') or 0)) for s in services])
         elif not amount:
             amount = booking.gross_amount
+
+        if amount is not None and float(amount) < 0:
+            return Response({"Success": False, "Message": "Amount cannot be negative."}, status=status.HTTP_400_BAD_REQUEST)
 
         booking.payment_method = payment_method
         booking.gross_amount = amount
@@ -844,18 +1053,30 @@ def update_booking(request):
         if 'slot_id' in data and data['slot_id']:
             booking.slot = SlotMaster.objects.get(slot_id=data['slot_id'])
         if 'date' in data and data['date']:
-            # Assuming slot_booking_datetime stores the date
             from datetime import datetime
             dt = datetime.strptime(data['date'], '%Y-%m-%d')
             booking.slot_booking_datetime = dt
         if 'address' in data:
-            booking.address = data['address']
-        if 'payment_status' in data:
+            booking.address = strip_tags(str(data['address'] or '')).strip()
+
+        # Strictly restrict payment_status updates to Administrators only (prevents Payment Forgery)
+        if 'payment_status' in data and token_user_type in ['admin', 'superadmin']:
             booking.payment_status = data['payment_status']
-        if 'prescription_file' in data:
-            booking.prescription_filename = data['prescription_file']
-        if 'image_file' in data:
-            booking.upload_or_click_photo = data['image_file']
+
+        # Prevent path traversal / arbitrary file injection in prescription_file & image_file
+        if 'prescription_file' in data and data['prescription_file'] is not None:
+            raw_pres = str(data['prescription_file']).strip()
+            if '..' in raw_pres or '<' in raw_pres or '>' in raw_pres:
+                return Response({"Success": False, "Message": "Invalid prescription filename."}, status=status.HTTP_400_BAD_REQUEST)
+            if token_user_type in admin_roles or raw_pres == '' or raw_pres == (booking.prescription_filename or ''):
+                booking.prescription_filename = raw_pres
+
+        if 'image_file' in data and data['image_file'] is not None:
+            raw_img = str(data['image_file']).strip()
+            if '..' in raw_img or '<' in raw_img or '>' in raw_img:
+                return Response({"Success": False, "Message": "Invalid image filename."}, status=status.HTTP_400_BAD_REQUEST)
+            if token_user_type in admin_roles or raw_img == '' or raw_img == (booking.upload_or_click_photo or ''):
+                booking.upload_or_click_photo = raw_img
             
         booking.save()
 
@@ -863,7 +1084,7 @@ def update_booking(request):
             SlotBookingDetails.objects.filter(slot_booking=booking).delete()
             for svc_data in services:
                 service_id = svc_data.get('service_id')
-                price = svc_data.get('price') or 0
+                price = max(0, int(float(svc_data.get('price') or 0)))
                 service_obj = Service.objects.get(service_id=service_id) if service_id else None
                 if service_obj:
                     SlotBookingDetails.objects.create(

@@ -5,7 +5,7 @@ from django.conf import settings
 from django.conf.urls.static import static
 
 from users.views import (UserViewSet, DPDPConsentLogViewSet,
-                            send_otp, verify_otp, signup, authenticate_user,
+                            send_otp, verify_otp, signup, authenticate_user, verify_session,
                             forget_mpin, get_visitor_mpin, employee_login,
                             update_password, tracking_api, send_login_otp, login_with_otp,
                             consultant_exam_api, consultant_exam_submit, consultant_submissions_list,
@@ -51,6 +51,7 @@ urlpatterns = [
     path('api/auth/verify_otp', verify_otp, name='verify_otp'),
     path('api/auth/signup', signup, name='signup'),
     path('api/auth/login', authenticate_user, name='login'),
+    path('api/auth/verify_session', verify_session, name='verify_session'),
     path('api/auth/send_login_otp', send_login_otp, name='send_login_otp'),
     path('api/auth/login_with_otp', login_with_otp, name='login_with_otp'),
     path('api/auth/employee_login', employee_login, name='employee_login'),

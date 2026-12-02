@@ -35,6 +35,65 @@ from .serializers import UserSerializer, UserLocationHistorySerializer, DPDPCons
 from otp_master.models import OtpMaster
 from .models import User, UserLocationHistory, DPDPConsentLog, generate_consent_id, ConsultantExamResponse, TechnicianOnboarding
 
+from django.core.cache import cache
+
+def _is_otp_locked(mobile):
+    if not mobile:
+        return False
+    return bool(cache.get(f"otp_locked:{mobile}"))
+
+def _record_otp_failure(mobile):
+    if not mobile:
+        return
+    key = f"otp_fail:{mobile}"
+    fails = cache.get(key, 0) + 1
+    cache.set(key, fails, timeout=900)
+    if fails >= 5:
+        cache.set(f"otp_locked:{mobile}", True, timeout=900)
+        OtpMaster.objects.filter(mobile=mobile).delete()
+
+def _clear_otp_failures(mobile):
+    if not mobile:
+        return
+    cache.delete(f"otp_fail:{mobile}")
+    cache.delete(f"otp_locked:{mobile}")
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def verify_session(request):
+    """
+    Derives the authenticated identity and role strictly from the server-signed Bearer token
+    and verifies the user is still active in the database (VAPT-04 UI role enforcement).
+    """
+    from django.core import signing
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return Response({"Success": False, "authenticated": False, "Message": "Authentication token required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    token = auth_header.split(' ', 1)[1].strip()
+    try:
+        user_info = signing.loads(token, max_age=86400 * 7)
+    except (signing.BadSignature, signing.SignatureExpired):
+        return Response({"Success": False, "authenticated": False, "Message": "Invalid or expired session token."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    user_id = user_info.get('UserID')
+    if not user_id:
+        return Response({"Success": False, "authenticated": False, "Message": "Malformed token."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    user = User.objects.select_related('user_type').filter(id=user_id).first()
+    if not user or not user.is_active:
+        return Response({"Success": False, "authenticated": False, "Message": "Account not found or inactive."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    role_name = user.user_type.user_type_name if user.user_type else 'Patient'
+    return Response({
+        "Success": True,
+        "authenticated": True,
+        "UserID": user.id,
+        "UserName": user.user_name,
+        "FullName": user.full_name or user.user_name,
+        "UserType": role_name,
+    }, status=status.HTTP_200_OK)
+
 class UserViewSet(viewsets.ModelViewSet):
     queryset = User.objects.all().order_by('-id')
     serializer_class = UserSerializer
@@ -48,13 +107,13 @@ class UserViewSet(viewsets.ModelViewSet):
         u_type = (user_info.get('UserType') or '').strip().lower()
         logged_in_user_id = user_info.get('UserID')
 
-        if u_type in ['admin', 'superadmin', 'technician admin', 'technician_admin']:
+        if u_type in ['admin', 'superadmin']:
             pass # Admins have full user directory access
         elif u_type in ['consultant admin', 'consultant_admin', 'consultantadmin']:
             # Consultant Admin strictly sees Consultant and Consultant Admin user accounts
             qs = qs.filter(user_type__user_type_name__in=['Consultant', 'Consultant Admin'])
         else:
-            # Patients, technicians, partners, or non-admin staff can only view their own user account
+            # All other roles (including Technician Admin, Patients, Technicians, Partners) can only view their own user account
             if logged_in_user_id:
                 qs = qs.filter(id=logged_in_user_id)
             else:
@@ -67,32 +126,51 @@ class UserViewSet(viewsets.ModelViewSet):
 
     def _prepare_data(self, data):
         data = data.copy()
+        user_info = getattr(self.request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+
         user_type_name = data.pop('userType', None)
         if type(user_type_name) is list:
             user_type_name = user_type_name[0]
             
         if user_type_name:
-            user_type = UserType.objects.filter(user_type_name=user_type_name).first()
-            if not user_type:
-                user_type = UserType.objects.create(user_type_name=user_type_name)
-            data['user_type'] = user_type.user_type_id
+            # Only administrators can assign or alter userType (VAPT-04)
+            if u_type in ['admin', 'superadmin', 'consultant admin', 'consultant_admin', 'consultantadmin']:
+                user_type = UserType.objects.filter(user_type_name=user_type_name).first()
+                if not user_type:
+                    user_type = UserType.objects.create(user_type_name=user_type_name)
+                data['user_type'] = user_type.user_type_id
             
-        if 'password' in data:
-            data['mpin'] = data['password']
+        # Secure password hashing (VAPT-08)
+        if 'password' in data and data['password']:
+            from django.contrib.auth.hashers import make_password
+            data['password'] = make_password(data['password'])
+            data['mpin'] = '' # Never store plaintext mpin
+        elif 'password' in data and not data['password']:
+            data.pop('password', None)
+            data.pop('mpin', None)
+
+        from django.utils.html import strip_tags
         if 'username' in data:
-            data['user_name'] = data['username']
+            data['user_name'] = strip_tags(str(data['username'])).strip()
         if 'fullName' in data and data['fullName']:
-            data['full_name'] = data['fullName']
+            data['full_name'] = strip_tags(str(data['fullName'])).strip()
         elif 'full_name' not in data and 'username' in data:
-            data['full_name'] = data['username']
+            data['full_name'] = strip_tags(str(data['username'])).strip()
         if 'mobile' in data:
-            data['mobile_number'] = data['mobile']
+            data['mobile_number'] = str(data['mobile']).strip()
             
         return data
 
     def create(self, request, *args, **kwargs):
         user_info = getattr(request, 'user_info', {})
-        u_type = (user_info.get('UserType') or '').lower()
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        
+        # Enforce function-level authorization: Only Master Admins and Consultant Admin can create users (VAPT-04)
+        allowed_creators = ['admin', 'superadmin', 'consultant admin', 'consultant_admin', 'consultantadmin']
+        if u_type not in allowed_creators:
+            return Response({"Success": False, "Message": "Access denied. Only administrators can create users via user management."}, status=status.HTTP_403_FORBIDDEN)
+
         if u_type in ['consultant admin', 'consultant_admin', 'consultantadmin']:
             req_type = request.data.get('userType')
             if req_type and req_type not in ['Consultant', 'Consultant Admin']:
@@ -106,13 +184,48 @@ class UserViewSet(viewsets.ModelViewSet):
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
     def update(self, request, *args, **kwargs):
-        partial = kwargs.pop('partial', False)
+        user_info = getattr(request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        logged_in_user_id = user_info.get('UserID')
         instance = self.get_object()
+
+        allowed_admins = ['admin', 'superadmin', 'consultant admin', 'consultant_admin', 'consultantadmin']
+        if u_type not in allowed_admins and instance.id != logged_in_user_id:
+            return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
+        if u_type in ['consultant admin', 'consultant_admin', 'consultantadmin']:
+            req_type = request.data.get('userType')
+            if req_type and req_type not in ['Consultant', 'Consultant Admin']:
+                return Response({"Success": False, "Message": "Consultant Admin can only manage Consultant accounts."}, status=status.HTTP_403_FORBIDDEN)
+
+        partial = kwargs.pop('partial', False)
         data = self._prepare_data(request.data)
+
+        # Prevent non-superadmins from escalating user_type or modifying is_active (VAPT-04)
+        if u_type not in ['admin', 'superadmin']:
+            data.pop('user_type', None)
+            data.pop('is_active', None)
+
         serializer = self.get_serializer(instance, data=data, partial=partial)
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
         return Response(serializer.data)
+
+    def destroy(self, request, *args, **kwargs):
+        user_info = getattr(request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        instance = self.get_object()
+
+        if u_type in ['admin', 'superadmin']:
+            pass
+        elif u_type in ['consultant admin', 'consultant_admin', 'consultantadmin']:
+            target_role = (instance.user_type.user_type_name if instance.user_type else '').strip().lower()
+            if target_role not in ['consultant', 'consultant admin']:
+                return Response({"Success": False, "Message": "Consultant Admin can only delete Consultant accounts."}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            return Response({"Success": False, "Message": "Access denied. Only administrators can delete user accounts."}, status=status.HTTP_403_FORBIDDEN)
+
+        return super().destroy(request, *args, **kwargs)
 
 @api_view(['POST'])
 @throttle_classes([OTPRateThrottle])
@@ -152,10 +265,13 @@ def send_otp(request):
 @throttle_classes([OTPRateThrottle])
 @permission_classes([AllowAny])
 def verify_otp(request):
-    mobile = request.data.get('mobile')
-    otp = request.data.get('otp')
+    mobile = str(request.data.get('mobile', '')).strip()
+    otp = str(request.data.get('otp', '')).strip()
     if not mobile or not otp:
-        return Response(False, status=status.HTTP_200_OK)
+        return Response({"Success": False, "StatusCode": False, "Message": "Mobile number and OTP are required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    if _is_otp_locked(mobile):
+        return Response({"Success": False, "StatusCode": False, "Message": "Too many failed OTP attempts. Please wait 15 minutes before trying again."}, status=status.HTTP_429_TOO_MANY_REQUESTS)
     
     fifteen_minutes_ago = timezone.now() - datetime.timedelta(minutes=15)
     latest_otp = OtpMaster.objects.filter(
@@ -163,10 +279,26 @@ def verify_otp(request):
         otp_datetime__gte=fifteen_minutes_ago
     ).order_by('-otp_id').first()
 
-    if latest_otp and str(latest_otp.otp).strip() == str(otp).strip():
-        return Response(True, status=status.HTTP_200_OK)
-    
-    return Response(False, status=status.HTTP_200_OK)
+    if latest_otp and str(latest_otp.otp).strip() == otp:
+        import uuid
+        from django.core import signing
+        token_nonce = uuid.uuid4().hex
+        verification_token = signing.dumps({
+            "mobile": mobile,
+            "purpose": "signup_verification",
+            "nonce": token_nonce,
+            "ts": timezone.now().timestamp()
+        }, salt="xrai_otp_verify_salt")
+
+        return Response({
+            "Success": True,
+            "StatusCode": True,
+            "Message": "OTP verified successfully.",
+            "verification_token": verification_token
+        }, status=status.HTTP_200_OK)
+
+    _record_otp_failure(mobile)
+    return Response({"Success": False, "StatusCode": False, "Message": "Invalid or expired OTP."}, status=status.HTTP_400_BAD_REQUEST)
 
 CLAUSE_DESCRIPTIONS = {
     'a': 'I have read and understood this Notice and Request for Consent.',
@@ -201,33 +333,110 @@ def format_consented_purposes(consent_record):
     }
 
 @api_view(['POST'])
+@throttle_classes([AuthRateThrottle])
 @permission_classes([AllowAny])
 def signup(request):
     try:
-        mobile = request.data.get('MobileNumber')
-        mpin = request.data.get('MPIN')
-        full_name = request.data.get('FullName')
-        email = request.data.get('Email')
-        gender = request.data.get('Gender')
-        age = request.data.get('Age')
-        otp = request.data.get('otp')
+        import re
+        from django.contrib.auth.hashers import make_password
+        from django.utils.html import strip_tags
+        from django.core import signing
+
+        mobile = str(request.data.get('MobileNumber', '')).strip()
+        mpin = str(request.data.get('MPIN', '')).strip()
+        full_name = strip_tags(str(request.data.get('FullName', '') or '')).strip()
+        email = str(request.data.get('Email', '') or '').strip()
+        gender = str(request.data.get('Gender', '') or '').strip().upper()
+        raw_age = request.data.get('Age')
+        otp = str(request.data.get('otp', '') or '').strip()
+        verification_token = request.data.get('verification_token')
         consent_record = request.data.get('consentRecord', {})
 
+        # 1. Validate Mobile Number
+        if not mobile or not re.match(r'^\+?[0-9]{10,15}$', mobile):
+            return Response({"Success": False, "Message": "A valid 10-digit mobile number is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 2. Validate Password / MPIN
+        if not mpin or len(mpin) < 4:
+            return Response({"Success": False, "Message": "Password / MPIN is required and must be at least 4 characters."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 3. Validate Age (VAPT-19: Enforce business-rule & reject invalid / negative ages)
+        age = None
+        if raw_age is not None and str(raw_age).strip() != '':
+            try:
+                age_val = int(raw_age)
+                if age_val < 1 or age_val > 125:
+                    return Response({"Success": False, "Message": "Invalid age. Age must be a positive number between 1 and 125."}, status=status.HTTP_400_BAD_REQUEST)
+                age = age_val
+            except (ValueError, TypeError):
+                return Response({"Success": False, "Message": "Age must be a valid integer number."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 4. Check if User Already Exists
         if User.objects.filter(mobile_number=mobile).exists():
-            return Response({"Success": False, "Message": "User already exists"}, status=status.HTTP_200_OK)
+            return Response({"Success": False, "Message": "User with this mobile number already exists. Please login."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 5. Server-Side OTP & Verification Check (VAPT-02: OTP authentication bypass prevention)
+        if _is_otp_locked(mobile):
+            return Response({
+                "Success": False,
+                "Message": "Too many failed OTP attempts. Please wait 15 minutes before trying again."
+            }, status=status.HTTP_429_TOO_MANY_REQUESTS)
+
+        otp_verified = False
+        fifteen_minutes_ago = timezone.now() - datetime.timedelta(minutes=15)
+
+        if otp:
+            matching_otp_record = OtpMaster.objects.filter(
+                mobile=mobile,
+                otp=otp,
+                otp_datetime__gte=fifteen_minutes_ago
+            ).order_by('-otp_id').first()
+            if matching_otp_record:
+                otp_verified = True
+
+        token_nonce = None
+        if not otp_verified and verification_token:
+            try:
+                token_data = signing.loads(verification_token, salt="xrai_otp_verify_salt", max_age=900)
+                token_nonce = token_data.get('nonce')
+                already_used = bool(token_nonce and cache.get(f"otp_nonce_used:{token_nonce}"))
+                if not already_used and token_data.get('mobile') == mobile and token_data.get('purpose') == 'signup_verification':
+                    otp_verified = True
+            except (signing.BadSignature, signing.SignatureExpired):
+                otp_verified = False
+
+        if not otp_verified:
+            _record_otp_failure(mobile)
+            return Response({
+                "Success": False,
+                "Message": "Invalid or expired OTP. Please verify your mobile number with a valid OTP to complete registration."
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        # Invalidate OTPs and single-use verification token immediately to prevent replay attacks
+        OtpMaster.objects.filter(mobile=mobile).delete()
+        if token_nonce:
+            cache.set(f"otp_nonce_used:{token_nonce}", True, timeout=960)
+        _clear_otp_failures(mobile)
+
+        # Sanitize Gender
+        if gender not in ['MALE', 'FEMALE', 'OTHER']:
+            gender = 'OTHER' if gender else None
 
         user_type = UserType.objects.filter(user_type_name="Patient").first()
         if not user_type:
             user_type = UserType.objects.create(user_type_name="Patient")
 
+        # Hash password securely using PBKDF2 (VAPT-08)
+        hashed_password = make_password(mpin)
+
         user = User.objects.create(
             user_type=user_type,
             user_name=mobile,
             mobile_number=mobile,
-            password=mpin,
-            mpin=mpin,
+            password=hashed_password,
+            mpin='', # Plaintext MPIN is never stored
             full_name=full_name,
-            email=email,
+            email=email or None,
             gender=gender,
             age=age
         )
@@ -235,12 +444,7 @@ def signup(request):
         # Record DPDP Consent Audit Trail
         consent_id = None
         try:
-            shared_otp_val = otp
-            if not shared_otp_val:
-                latest_otp_obj = OtpMaster.objects.filter(mobile=mobile).order_by('-otp_id').first()
-                if latest_otp_obj:
-                    shared_otp_val = latest_otp_obj.otp
-
+            shared_otp_val = otp or 'VERIFIED'
             consent_ts = timezone.now()
             if isinstance(consent_record, dict) and consent_record.get('timestamp'):
                 try:
@@ -260,7 +464,7 @@ def signup(request):
                 patient_id=user.id,
                 patient_number=mobile,
                 full_name=full_name,
-                email=email,
+                email=email or '',
                 shared_otp=shared_otp_val,
                 notice_version=notice_version,
                 notice_title='Digital Personal Data Protection Act, 2023 Consent Notice',
@@ -282,9 +486,9 @@ def signup(request):
             "Success": True, 
             "Message": "User registered successfully",
             "ConsentID": consent_id
-        }, status=status.HTTP_200_OK)
+        }, status=status.HTTP_201_CREATED)
     except Exception as e:
-        return Response({"Success": False, "Message": str(e)}, status=status.HTTP_200_OK)
+        return Response({"Success": False, "Message": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
 @api_view(['POST'])
 @throttle_classes([AuthRateThrottle])
@@ -298,6 +502,7 @@ def authenticate_user(request):
 
     try:
         from django.db import models
+        from django.contrib.auth.hashers import check_password, make_password
         user = User.objects.filter(models.Q(mobile_number=mobile_or_username) | models.Q(user_name=mobile_or_username)).first()
         
         if not user:
@@ -306,7 +511,19 @@ def authenticate_user(request):
         if not user.is_active:
             return Response({"Success": False, "message": "This account is inactive. Please contact administrator."}, status=status.HTTP_403_FORBIDDEN)
 
-        if user.mpin == mpin or user.password == mpin:
+        # Check password with hash or fallback to legacy plaintext (and auto-migrate to hash)
+        is_valid = False
+        mpin_str = str(mpin).strip()
+        if user.password and (user.password.startswith('pbkdf2_') or user.password.startswith('argon2') or user.password.startswith('bcrypt')):
+            is_valid = check_password(mpin_str, user.password)
+        elif user.mpin == mpin_str or user.password == mpin_str:
+            is_valid = True
+            # Seamless migration: upgrade legacy plaintext to salted hash!
+            user.password = make_password(mpin_str)
+            user.mpin = ''
+            user.save(update_fields=['password', 'mpin'])
+
+        if is_valid:
             from django.core import signing
             token_payload = {
                 "UserID": user.id,
@@ -381,27 +598,43 @@ def employee_login(request):
         return Response({"Success": False, "message": "Username and Password required."}, status=status.HTTP_200_OK)
 
     try:
-        user = User.objects.get(user_name=username, password=password)
+        from django.contrib.auth.hashers import check_password, make_password
+        user = User.objects.filter(user_name=username).first()
+        if not user:
+            return Response({"Success": False, "message": "Invalid username or password."}, status=status.HTTP_200_OK)
+
         if not user.is_active:
             return Response({"Success": False, "message": "This account is inactive. Please contact administrator."}, status=status.HTTP_403_FORBIDDEN)
 
-        from django.core import signing
-        token_payload = {
-            "UserID": user.id,
-            "UserType": user.user_type.user_type_name
-        }
-        auth_token = signing.dumps(token_payload)
+        is_valid = False
+        pwd_str = str(password).strip()
+        if user.password and (user.password.startswith('pbkdf2_') or user.password.startswith('argon2') or user.password.startswith('bcrypt')):
+            is_valid = check_password(pwd_str, user.password)
+        elif user.password == pwd_str or user.mpin == pwd_str:
+            is_valid = True
+            # Upgrade legacy plaintext to salted hash!
+            user.password = make_password(pwd_str)
+            user.mpin = ''
+            user.save(update_fields=['password', 'mpin'])
 
-        return Response({
-            "Success": True, 
-            "message": "Logged in successfully.",
-            "Token": auth_token,
-            "UserType": user.user_type.user_type_name,
-            "UserID": user.id,
-            "UserName": user.user_name
-        }, status=status.HTTP_200_OK)
-    except User.DoesNotExist:
-        return Response({"Success": False, "message": "Invalid username or password."}, status=status.HTTP_200_OK)
+        if is_valid:
+            from django.core import signing
+            token_payload = {
+                "UserID": user.id,
+                "UserType": user.user_type.user_type_name
+            }
+            auth_token = signing.dumps(token_payload)
+
+            return Response({
+                "Success": True, 
+                "message": "Logged in successfully.",
+                "Token": auth_token,
+                "UserType": user.user_type.user_type_name,
+                "UserID": user.id,
+                "UserName": user.user_name
+            }, status=status.HTTP_200_OK)
+        else:
+            return Response({"Success": False, "message": "Invalid username or password."}, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({"Success": False, "message": "Authentication error."}, status=status.HTTP_200_OK)
 
@@ -409,9 +642,9 @@ def employee_login(request):
 @throttle_classes([OTPRateThrottle])
 @permission_classes([AllowAny])
 def update_password(request):
-    mobile = request.data.get('mobile')
+    mobile = str(request.data.get('mobile') or '').strip()
     new_password = request.data.get('new_password')
-    otp = request.data.get('otp')
+    otp = str(request.data.get('otp') or '').strip()
     
     if not mobile or not new_password:
         return Response({"Success": False, "Message": "Mobile and New Password are required."}, status=status.HTTP_400_BAD_REQUEST)
@@ -419,57 +652,78 @@ def update_password(request):
     if not otp:
         return Response({"Success": False, "Message": "Valid OTP is required to reset password."}, status=status.HTTP_400_BAD_REQUEST)
 
+    if _is_otp_locked(mobile):
+        return Response({"Success": False, "Message": "Too many failed OTP attempts. Please wait 15 minutes before trying again."}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+
     fifteen_minutes_ago = timezone.now() - datetime.timedelta(minutes=15)
     valid_otp = OtpMaster.objects.filter(
         mobile=mobile,
-        otp=str(otp).strip(),
+        otp=otp,
         otp_datetime__gte=fifteen_minutes_ago
     ).order_by('-otp_id').first()
 
     if not valid_otp:
+        _record_otp_failure(mobile)
         return Response({"Success": False, "Message": "Invalid or expired OTP. Please verify again."}, status=status.HTTP_400_BAD_REQUEST)
 
     try:
+        from django.contrib.auth.hashers import make_password
         user = User.objects.filter(mobile_number=mobile).first()
         if not user:
             return Response({"Success": False, "Message": "User not found."}, status=status.HTTP_404_NOT_FOUND)
         
-        user.password = new_password
-        user.mpin = new_password
-        user.save()
+        user.password = make_password(new_password)
+        user.mpin = ''
+        user.save(update_fields=['password', 'mpin'])
 
-        # Delete all OTPs for this mobile to prevent re-use
+        # Delete all OTPs for this mobile to prevent re-use and clear failure counter
         OtpMaster.objects.filter(mobile=mobile).delete()
+        _clear_otp_failures(mobile)
 
         return Response({"Success": True, "Message": "Password updated successfully."}, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({"Success": False, "Message": "Error updating password."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 @api_view(['GET', 'POST'])
-@permission_classes([AllowAny]) # Adjust if needing auth
 def tracking_api(request):
     from bookings.models import SlotBookingMaster
 
+    user_info = getattr(request, 'user_info', {})
+    token_user_type = str(user_info.get('UserType', '')).strip().lower()
+    token_user_id = user_info.get('UserID')
+
+    if not token_user_id:
+        return Response({"Success": False, "Message": "Authentication required for location tracking."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    admin_roles = ['admin', 'superadmin', 'technician admin', 'technician_admin']
+
     if request.method == 'POST':
-        # Check if booking is already Completed. If completed, lock and reject updates permanently.
         slot_booking_id = request.data.get('slot_booking')
-        if slot_booking_id:
-            try:
-                booking = SlotBookingMaster.objects.filter(slot_booking_id=slot_booking_id).first()
-                if booking and str(booking.status or '').strip().lower() == 'completed':
-                    return Response({
-                        "Success": False,
-                        "Message": "Tracking is stopped for this case because it is already marked as Completed.",
-                        "is_completed": True
-                    }, status=status.HTTP_400_BAD_REQUEST)
-            except Exception:
-                pass
+        if not slot_booking_id:
+            return Response({"Success": False, "Message": "slot_booking is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        booking = SlotBookingMaster.objects.filter(slot_booking_id=slot_booking_id).first()
+        if not booking:
+            return Response({"Success": False, "Message": "Booking not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        # Only assigned technician or admins can update GPS tracking
+        if token_user_type not in admin_roles:
+            if token_user_type != 'technician' or booking.service_provider_id != token_user_id:
+                return Response({"Success": False, "Message": "Access denied. Only the assigned technician can update tracking."}, status=status.HTTP_403_FORBIDDEN)
+
+        # Check if booking is already Completed. If completed, lock and reject updates permanently.
+        if str(booking.status or '').strip().lower() == 'completed':
+            return Response({
+                "Success": False,
+                "Message": "Tracking is stopped for this case because it is already marked as Completed.",
+                "is_completed": True
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         # Technician pushes location
-        serializer = UserLocationHistorySerializer(data=request.data)
+        post_data = request.data.copy()
+        post_data['user'] = token_user_id
+        serializer = UserLocationHistorySerializer(data=post_data)
         if serializer.is_valid():
-            # If we don't have legacy_location_id provided, default it to 0
-            # because it is an integer field in DB
             serializer.save(legacy_location_id=request.data.get('legacy_location_id', 0))
             return Response({"Success": True, "Message": "Location saved"}, status=status.HTTP_201_CREATED)
         return Response({"Success": False, "Message": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -481,8 +735,23 @@ def tracking_api(request):
             return Response({"Success": False, "Message": "booking_id is required"}, status=status.HTTP_400_BAD_REQUEST)
         
         booking = SlotBookingMaster.objects.filter(slot_booking_id=booking_id).first()
-        is_completed = (booking is not None and str(booking.status or '').strip().lower() == 'completed')
-        booking_status = booking.status if (booking and booking.status) else 'Pending'
+        if not booking:
+            return Response({"Success": False, "Message": "Booking not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        # Enforce booking visibility authorization (prevents tracking IDOR across patients/technicians)
+        if token_user_type in admin_roles:
+            pass
+        elif token_user_type == 'technician':
+            if booking.service_provider_id != token_user_id:
+                return Response({"Success": False, "Message": "Access denied to unassigned booking tracking."}, status=status.HTTP_403_FORBIDDEN)
+        elif token_user_type in ['patient', 'partner']:
+            if booking.user_id != token_user_id and (not booking.patient or booking.patient.user_id != token_user_id):
+                return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            return Response({"Success": False, "Message": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
+        is_completed = (str(booking.status or '').strip().lower() == 'completed')
+        booking_status = booking.status if booking.status else 'Pending'
 
         locations = UserLocationHistory.objects.filter(slot_booking_id=booking_id).order_by('timestamp')
         serializer = UserLocationHistorySerializer(locations, many=True)
@@ -540,23 +809,30 @@ def send_login_otp(request):
 @throttle_classes([AuthRateThrottle])
 @permission_classes([AllowAny])
 def login_with_otp(request):
-    mobile = request.data.get('mobile')
-    otp = request.data.get('otp')
+    mobile = str(request.data.get('mobile') or '').strip()
+    otp = str(request.data.get('otp') or '').strip()
 
     if not mobile or not otp:
         return Response({"Success": False, "message": "Mobile number and OTP are required."}, status=status.HTTP_200_OK)
 
+    from django.db import models
+    user = User.objects.filter(models.Q(mobile_number=mobile) | models.Q(user_name=mobile)).first()
+    lookup_mobile = user.mobile_number if (user and user.mobile_number) else mobile
+
+    if _is_otp_locked(lookup_mobile):
+        return Response({"Success": False, "message": "Too many failed OTP attempts. Please wait 15 minutes before trying again."}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+
     fifteen_minutes_ago = timezone.now() - datetime.timedelta(minutes=15)
     latest_otp = OtpMaster.objects.filter(
-        mobile=mobile,
+        mobile=lookup_mobile,
         otp_datetime__gte=fifteen_minutes_ago
     ).order_by('-otp_id').first()
 
-    if latest_otp and str(latest_otp.otp).strip() == str(otp).strip():
-        # Invalidate OTP immediately to prevent replay attacks
-        latest_otp.delete()
+    if latest_otp and str(latest_otp.otp).strip() == otp:
+        # Invalidate OTP immediately to prevent replay attacks and clear lockouts
+        OtpMaster.objects.filter(mobile=lookup_mobile).delete()
+        _clear_otp_failures(lookup_mobile)
 
-        user = User.objects.filter(mobile_number=mobile).first()
         if user:
             if not user.is_active:
                 return Response({"Success": False, "message": "This account is inactive. Please contact administrator."}, status=status.HTTP_403_FORBIDDEN)
@@ -583,11 +859,11 @@ def login_with_otp(request):
         else:
             return Response({"Success": False, "message": "User not found."}, status=status.HTTP_200_OK)
 
+    _record_otp_failure(lookup_mobile)
     return Response({"Success": False, "message": "Invalid or expired OTP."}, status=status.HTTP_200_OK)
 
 
 class DPDPConsentLogViewSet(viewsets.ModelViewSet):
-    permission_classes = [AllowAny]
     queryset = DPDPConsentLog.objects.all().order_by('-created_at')
     serializer_class = DPDPConsentLogSerializer
     pagination_class = StandardResultsSetPagination
@@ -595,24 +871,68 @@ class DPDPConsentLogViewSet(viewsets.ModelViewSet):
     search_fields = ['consent_id', 'patient_number', 'patient_id', 'full_name', 'email', 'shared_otp', 'status', 'notice_version']
 
     def get_queryset(self):
+        user_info = getattr(self.request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        logged_in_user_id = user_info.get('UserID')
+
         queryset = DPDPConsentLog.objects.all().order_by('-created_at')
+
+        # VAPT-04: Derive access strictly from authenticated session
+        if u_type in ['admin', 'superadmin']:
+            pass # SuperAdmin and Admin have complete directory visibility
+        elif logged_in_user_id:
+            # Patients/users can strictly view only their own DPDP consent log
+            queryset = queryset.filter(user_id=logged_in_user_id)
+        else:
+            # Anonymous callers have zero access to consent logs
+            return queryset.none()
+
         status_param = self.request.query_params.get('status')
         if status_param:
             queryset = queryset.filter(status=status_param.upper())
         patient_param = self.request.query_params.get('patient_number')
-        if patient_param:
+        if patient_param and u_type in ['admin', 'superadmin']:
             queryset = queryset.filter(patient_number=patient_param)
         patient_id_param = self.request.query_params.get('patient_id')
-        if patient_id_param:
+        if patient_id_param and u_type in ['admin', 'superadmin']:
             queryset = queryset.filter(patient_id=patient_id_param)
         consent_id_param = self.request.query_params.get('consent_id')
         if consent_id_param:
             queryset = queryset.filter(consent_id=consent_id_param)
         return queryset
 
+    def perform_create(self, serializer):
+        from rest_framework.exceptions import PermissionDenied
+        user_info = getattr(self.request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        if u_type not in ['admin', 'superadmin']:
+            raise PermissionDenied("Administrator privileges required to create consent logs directly.")
+        serializer.save()
+
+    def perform_update(self, serializer):
+        from rest_framework.exceptions import PermissionDenied
+        user_info = getattr(self.request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        if u_type not in ['admin', 'superadmin']:
+            raise PermissionDenied("Administrator privileges required to modify consent logs directly.")
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        from rest_framework.exceptions import PermissionDenied
+        user_info = getattr(self.request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        if u_type not in ['admin', 'superadmin']:
+            raise PermissionDenied("Administrator privileges required to delete consent logs.")
+        instance.delete()
+
     @action(detail=True, methods=['post'])
     def withdraw(self, request, pk=None):
         """Allows SuperAdmin to record consent withdrawal or approve a patient's pending revocation request"""
+        user_info = getattr(request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        if u_type not in ['admin', 'superadmin']:
+            return Response({"Success": False, "Message": "Access denied. Administrator privileges required to withdraw consent."}, status=status.HTTP_403_FORBIDDEN)
+
         consent = self.get_object()
         reason = request.data.get('reason', 'SuperAdmin recorded consent withdrawal under DPDP Act Section 6(4)')
         withdrawn_by = request.data.get('withdrawn_by', 'SuperAdmin')
@@ -638,6 +958,11 @@ class DPDPConsentLogViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def reject_withdrawal(self, request, pk=None):
         """Allows SuperAdmin to reject or dismiss a pending consent revocation request"""
+        user_info = getattr(request, 'user_info', {})
+        u_type = (user_info.get('UserType') or '').strip().lower()
+        if u_type not in ['admin', 'superadmin']:
+            return Response({"Success": False, "Message": "Access denied. Administrator privileges required to reject withdrawal."}, status=status.HTTP_403_FORBIDDEN)
+
         consent = self.get_object()
         remarks = request.data.get('remarks', 'Revocation request rejected/dismissed by SuperAdmin')
         rejected_by = request.data.get('rejected_by', 'SuperAdmin')
@@ -656,14 +981,11 @@ class DPDPConsentLogViewSet(viewsets.ModelViewSet):
     def my_consent(self, request):
         """Allows logged-in patient to view their DPDP consent record, update granular preferences, or submit a revocation request."""
         user_info = getattr(request, 'user_info', {})
-        user_id = user_info.get('UserID') or request.query_params.get('user_id')
-        user_name = user_info.get('UserName')
+        user_id = user_info.get('UserID')
+        if not user_id:
+            return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
 
-        user = None
-        if user_id:
-            user = User.objects.filter(id=user_id).first()
-        elif user_name:
-            user = User.objects.filter(user_name=user_name).first()
+        user = User.objects.filter(id=user_id).first()
 
         consent = None
         if user:
@@ -777,21 +1099,21 @@ class DPDPConsentLogViewSet(viewsets.ModelViewSet):
 
 
 @api_view(['GET', 'POST', 'PATCH'])
-@permission_classes([AllowAny])
 def consultant_exam_api(request):
     """
     Retrieves or saves the exam answers and progress for the authenticated Consultant.
     """
     user_info = getattr(request, 'user_info', {})
-    data_dict = request.data if hasattr(request, 'data') and isinstance(request.data, dict) else {}
-    user_id = user_info.get('UserID') or request.query_params.get('user_id') or data_dict.get('user_id')
-    user_name = user_info.get('UserName') or request.query_params.get('username') or data_dict.get('username') or data_dict.get('user_name')
+    u_type = (user_info.get('UserType') or '').strip().lower()
+    user_id = user_info.get('UserID')
 
-    user = None
-    if user_id:
-        user = User.objects.filter(id=user_id).first()
-    elif user_name:
-        user = User.objects.filter(user_name=user_name).first()
+    if not user_id or u_type not in ['consultant', 'admin', 'superadmin', 'consultant admin', 'consultant_admin', 'consultantadmin']:
+        return Response({
+            "Success": False,
+            "Message": "Consultant user authentication required."
+        }, status=status.HTTP_401_UNAUTHORIZED if not user_id else status.HTTP_403_FORBIDDEN)
+
+    user = User.objects.filter(id=user_id).first()
 
     if not user:
         return Response({
@@ -863,21 +1185,21 @@ def consultant_exam_api(request):
 
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
 def consultant_exam_submit(request):
     """
     Explicit submit endpoint for finalizing consultant exam submission.
     """
     user_info = getattr(request, 'user_info', {})
-    data_dict = request.data if hasattr(request, 'data') and isinstance(request.data, dict) else {}
-    user_id = user_info.get('UserID') or request.query_params.get('user_id') or data_dict.get('user_id')
-    user_name = user_info.get('UserName') or request.query_params.get('username') or data_dict.get('username') or data_dict.get('user_name')
+    u_type = (user_info.get('UserType') or '').strip().lower()
+    user_id = user_info.get('UserID')
 
-    user = None
-    if user_id:
-        user = User.objects.filter(id=user_id).first()
-    elif user_name:
-        user = User.objects.filter(user_name=user_name).first()
+    if not user_id or u_type not in ['consultant', 'admin', 'superadmin', 'consultant admin', 'consultant_admin', 'consultantadmin']:
+        return Response({
+            "Success": False,
+            "Message": "Consultant user authentication required."
+        }, status=status.HTTP_401_UNAUTHORIZED if not user_id else status.HTTP_403_FORBIDDEN)
+
+    user = User.objects.filter(id=user_id).first()
 
     if not user:
         return Response({
@@ -912,12 +1234,33 @@ def consultant_exam_submit(request):
     }, status=status.HTTP_200_OK)
 
 
+def _check_consultant_admin(request):
+    user_info = getattr(request, 'user_info', {})
+    u_type = (user_info.get('UserType') or '').strip().lower()
+    user_id = user_info.get('UserID')
+    if not user_id:
+        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+    if u_type not in ['consultant admin', 'consultant_admin', 'consultantadmin', 'admin', 'superadmin']:
+        return Response({"Success": False, "Message": "Consultant Admin privileges required."}, status=status.HTTP_403_FORBIDDEN)
+    return None
+
+def _sanitize_csv_cell(val):
+    if val is None:
+        return ''
+    s = str(val)
+    if s and s[0] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + s
+    return s
+
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def consultant_submissions_list(request):
     """
     List all consultant examination submissions with filtering, search, and activity metrics.
     """
+    auth_err = _check_consultant_admin(request)
+    if auth_err:
+        return auth_err
+
     qs = ConsultantExamResponse.objects.select_related('user', 'evaluated_by').all()
 
     # Search filter
@@ -1000,11 +1343,14 @@ def consultant_submissions_list(request):
 
 
 @api_view(['GET', 'PATCH', 'DELETE'])
-@permission_classes([AllowAny])
 def consultant_submission_detail(request, id):
     """
     Retrieve full details, update evaluation status / notes, or delete a consultant submission.
     """
+    auth_err = _check_consultant_admin(request)
+    if auth_err:
+        return auth_err
+
     submission = ConsultantExamResponse.objects.select_related('user', 'evaluated_by').filter(id=id).first()
     if not submission:
         return Response({"Success": False, "Message": "Consultant submission not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -1068,11 +1414,14 @@ def consultant_submission_detail(request, id):
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def consultant_submission_download(request, id):
     """
     Download a single consultant submission as a formatted text file.
     """
+    auth_err = _check_consultant_admin(request)
+    if auth_err:
+        return auth_err
+
     submission = ConsultantExamResponse.objects.select_related('user').filter(id=id).first()
     if not submission:
         return Response({"Success": False, "Message": "Consultant submission not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -1089,11 +1438,14 @@ def consultant_submission_download(request, id):
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
 def consultant_submissions_export_csv(request):
     """
     Export all consultant submissions to CSV format for download.
     """
+    auth_err = _check_consultant_admin(request)
+    if auth_err:
+        return auth_err
+
     submissions = ConsultantExamResponse.objects.select_related('user', 'evaluated_by').all().order_by('-last_saved_at')
 
     response = HttpResponse(content_type='text/csv; charset=utf-8')
@@ -1122,20 +1474,20 @@ def consultant_submissions_export_csv(request):
         stats = s.progress_stats or {}
         writer.writerow([
             s.id,
-            s.user.user_name if s.user else '',
-            s.user.full_name if s.user else '',
-            s.user.mobile_number if s.user else '',
+            _sanitize_csv_cell(s.user.user_name if s.user else ''),
+            _sanitize_csv_cell(s.user.full_name if s.user else ''),
+            _sanitize_csv_cell(s.user.mobile_number if s.user else ''),
             s.status,
             stats.get('completed_cases', 0),
             stats.get('total_cases', 13),
             f"{stats.get('percent', 0)}%",
-            s.current_view,
+            _sanitize_csv_cell(s.current_view),
             s.started_at.strftime('%Y-%m-%d %H:%M:%S') if s.started_at else '',
             s.last_saved_at.strftime('%Y-%m-%d %H:%M:%S') if s.last_saved_at else '',
             s.submitted_at.strftime('%Y-%m-%d %H:%M:%S') if s.submitted_at else '',
             s.evaluated_at.strftime('%Y-%m-%d %H:%M:%S') if s.evaluated_at else '',
-            s.evaluated_by.full_name or s.evaluated_by.user_name if s.evaluated_by else '',
-            s.admin_notes or ''
+            _sanitize_csv_cell(s.evaluated_by.full_name or s.evaluated_by.user_name if s.evaluated_by else ''),
+            _sanitize_csv_cell(s.admin_notes or '')
         ])
 
     return response
@@ -1150,33 +1502,69 @@ def consultant_submissions_export_csv(request):
 @permission_classes([AllowAny])
 def submit_technician_onboarding(request):
     try:
+        import json, os, uuid
+        from django.utils.html import strip_tags
+
         data = request.data.copy()
-        
-        full_name = data.get('full_name', '').strip()
-        mobile_number = data.get('mobile_number', '').strip()
-        address = data.get('address', '').strip()
+
+        # Strip administrative fields so applicants cannot self-approve or tamper with rates
+        for protected_field in ['status', 'agreed_rates', 'admin_notes', 'email_sent', 'email_sent_at', 'reviewed_at', 'reviewed_by']:
+            data.pop(protected_field, None)
+
+        full_name = strip_tags(str(data.get('full_name', '') or '')).strip()
+        mobile_number = strip_tags(str(data.get('mobile_number', '') or '')).strip()
+        address = strip_tags(str(data.get('address', '') or '')).strip()
         
         if not full_name or not mobile_number or not address:
             return Response({
                 'Success': False,
                 'Message': 'Full Name, Mobile Number, and Address are required.'
             }, status=status.HTTP_400_BAD_REQUEST)
-        
-        import json
+
+        # Sanitize free-text fields
+        data['full_name'] = full_name
+        data['mobile_number'] = mobile_number
+        data['address'] = address
+        for text_key in ['city', 'state', 'work_location', 'education_qualification', 'experience_details', 'account_holder_name', 'bank_name', 'branch_name']:
+            if text_key in data and isinstance(data[text_key], str):
+                data[text_key] = strip_tags(data[text_key]).strip()
+
+        # Validate uploaded photos (only safe image formats <= 10MB, randomized filenames)
+        allowed_img_exts = {'.jpg', '.jpeg', '.png', '.webp'}
+        for img_field in ['photo', 'live_photo']:
+            img_file = request.FILES.get(img_field)
+            if img_file:
+                if img_file.size > 10 * 1024 * 1024:
+                    return Response({'Success': False, 'Message': f'{img_field} exceeds 10MB limit.'}, status=status.HTTP_400_BAD_REQUEST)
+                ext = os.path.splitext(img_file.name or '')[1].lower()
+                if not ext and hasattr(img_file, 'content_type'):
+                    ct = str(getattr(img_file, 'content_type', '')).lower()
+                    if 'jpeg' in ct or 'jpg' in ct:
+                        ext = '.jpg'
+                    elif 'png' in ct:
+                        ext = '.png'
+                    elif 'webp' in ct:
+                        ext = '.webp'
+                if ext not in allowed_img_exts:
+                    return Response({'Success': False, 'Message': f'Invalid image format for {img_field}. Allowed: JPG, PNG, WEBP.'}, status=status.HTTP_400_BAD_REQUEST)
+                img_file.name = f"{uuid.uuid4().hex}{ext}"
+
         skills_raw = data.get('skills')
         if skills_raw:
             if isinstance(skills_raw, str):
                 try:
-                    json.loads(skills_raw)
+                    parsed_skills = json.loads(skills_raw)
+                    if isinstance(parsed_skills, list):
+                        data['skills'] = json.dumps([strip_tags(str(s)).strip() for s in parsed_skills])
                 except Exception:
-                    items = [s.strip() for s in skills_raw.split(',') if s.strip()]
+                    items = [strip_tags(s).strip() for s in skills_raw.split(',') if s.strip()]
                     data['skills'] = json.dumps(items)
             elif isinstance(skills_raw, list):
-                data['skills'] = json.dumps(skills_raw)
+                data['skills'] = json.dumps([strip_tags(str(s)).strip() for s in skills_raw])
 
         serializer = TechnicianOnboardingSerializer(data=data)
         if serializer.is_valid():
-            onboarding = serializer.save()
+            onboarding = serializer.save(status='PENDING')
             return Response({
                 'Success': True,
                 'Message': 'Application submitted successfully! Our team will review your application shortly.',
@@ -1193,7 +1581,7 @@ def submit_technician_onboarding(request):
     except Exception as e:
         return Response({
             'Success': False,
-            'Message': f"Submission error: {str(e)}"
+            'Message': "Submission error occurred."
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -1202,6 +1590,7 @@ def send_technician_confirmation_email(app, agreed_rates=None, custom_message=No
         raise ValueError("Technician does not have an email address provided.")
     
     import json
+    from django.utils.html import escape
     rates_raw = agreed_rates or app.agreed_rates
     rates_list = []
     rates_is_tabular = False
@@ -1223,10 +1612,10 @@ def send_technician_confirmation_email(app, agreed_rates=None, custom_message=No
         rates_rows_html = "".join([
             f"""
             <tr style="border-bottom: 1px solid #e2e8f0; font-size: 13px;">
-              <td style="padding: 10px 12px; font-weight: 600; color: #0f172a;">{r.get('service', 'Service')}</td>
-              <td style="padding: 10px 12px; font-weight: 800; color: #0f766e;">₹{r.get('rate', '0')}</td>
-              <td style="padding: 10px 12px; color: #475569; font-size: 12px;">{r.get('unit', 'Per Case')}</td>
-              <td style="padding: 10px 12px; color: #64748b; font-size: 12px;">{r.get('notes', '')}</td>
+              <td style="padding: 10px 12px; font-weight: 600; color: #0f172a;">{escape(str(r.get('service', 'Service')))}</td>
+              <td style="padding: 10px 12px; font-weight: 800; color: #0f766e;">₹{escape(str(r.get('rate', '0')))}</td>
+              <td style="padding: 10px 12px; color: #475569; font-size: 12px;">{escape(str(r.get('unit', 'Per Case')))}</td>
+              <td style="padding: 10px 12px; color: #64748b; font-size: 12px;">{escape(str(r.get('notes', '')))}</td>
             </tr>
             """
             for r in rates_list
@@ -1252,7 +1641,7 @@ def send_technician_confirmation_email(app, agreed_rates=None, custom_message=No
         ])
     else:
         rates_display_text = str(rates_raw or "Standard rates as discussed with operations team")
-        rates_html_block = f'<div style="font-size: 14px; font-weight: 700; color: #134e4a; white-space: pre-wrap;">{rates_display_text}</div>'
+        rates_html_block = f'<div style="font-size: 14px; font-weight: 700; color: #134e4a; white-space: pre-wrap;">{escape(rates_display_text)}</div>'
         rates_plain_text = rates_display_text
 
     skills_display = ", ".join(app.skills) if isinstance(app.skills, list) else str(app.skills or "Diagnostic Procedures")
@@ -1260,6 +1649,13 @@ def send_technician_confirmation_email(app, agreed_rates=None, custom_message=No
     subject = "Welcome to XRAi Digital Field Network - Application Approved!"
     from_email = getattr(settings, 'DEFAULT_FROM_EMAIL', 'info@xraidigital.com')
     to_email = [app.email]
+
+    safe_name = escape(str(app.full_name or ''))
+    safe_custom_message = escape(str(custom_message or '')) if custom_message else ''
+    safe_skills = escape(skills_display)
+    safe_location = escape(str(app.work_location or ''))
+    safe_mobile = escape(str(app.mobile_number or ''))
+    safe_bank = escape(str(app.bank_name or 'On file'))
 
     html_content = f"""
     <!DOCTYPE html>
@@ -1295,12 +1691,12 @@ def send_technician_confirmation_email(app, agreed_rates=None, custom_message=No
         </div>
         <div class="body-content">
           <span class="badge-success">&#10003; Application Approved</span>
-          <h2 style="margin: 0 0 12px 0; color: #0f172a; font-size: 20px;">Dear {app.full_name},</h2>
+          <h2 style="margin: 0 0 12px 0; color: #0f172a; font-size: 20px;">Dear {safe_name},</h2>
           <p style="font-size: 14px; color: #334155; margin-bottom: 16px;">
             We are pleased to inform you that your onboarding application to join <strong>XRAi Digital</strong> as a Field Diagnostic Technician has been <strong>approved</strong>!
           </p>
           
-          {f'<div style="background-color: #f8fafc; border-left: 4px solid #0284c7; padding: 12px 16px; margin: 16px 0; font-size: 13px; color: #0369a1;">{custom_message}</div>' if custom_message else ''}
+          {f'<div style="background-color: #f8fafc; border-left: 4px solid #0284c7; padding: 12px 16px; margin: 16px 0; font-size: 13px; color: #0369a1;">{safe_custom_message}</div>' if safe_custom_message else ''}
 
           <div class="rates-card">
             <h3>Agreed Technician Payout Rates:</h3>
@@ -1310,26 +1706,26 @@ def send_technician_confirmation_email(app, agreed_rates=None, custom_message=No
           <table class="details-table">
             <tr>
               <td class="label">Approved Modalities:</td>
-              <td class="value">{skills_display}</td>
+              <td class="value">{safe_skills}</td>
             </tr>
             <tr>
               <td class="label">Operating Location:</td>
-              <td class="value">{app.work_location}</td>
+              <td class="value">{safe_location}</td>
             </tr>
             <tr>
               <td class="label">Contact Mobile:</td>
-              <td class="value">{app.mobile_number}</td>
+              <td class="value">{safe_mobile}</td>
             </tr>
             <tr>
               <td class="label">Registered Bank:</td>
-              <td class="value">{app.bank_name or 'On file'}</td>
+              <td class="value">{safe_bank}</td>
             </tr>
           </table>
 
           <div class="steps">
             <h4>Next Steps for Field Deployment:</h4>
             <ol>
-              <li>Our Field Operations Coordinator will connect with you on <strong>{app.mobile_number}</strong> to coordinate kit verification and route assignments.</li>
+              <li>Our Field Operations Coordinator will connect with you on <strong>{safe_mobile}</strong> to coordinate kit verification and route assignments.</li>
               <li>You will receive your <strong>Technician Mobile App credentials</strong> to start receiving home-visit diagnostic bookings.</li>
               <li>All completed cases will be logged on your app and payouts will be credited per the agreed rates above.</li>
             </ol>
@@ -1378,6 +1774,11 @@ Email: info@xraidigital.com | Toll-Free: 1800 270 2900
 
 @api_view(['GET', 'PATCH', 'POST'])
 def admin_technician_onboardings(request):
+    user_info = getattr(request, 'user_info', {})
+    u_type = (user_info.get('UserType') or '').strip().lower()
+    if u_type not in ['admin', 'superadmin', 'technician admin', 'technician_admin']:
+        return Response({'Success': False, 'Message': 'Unauthorized. Administrator access required.'}, status=status.HTTP_403_FORBIDDEN)
+
     if request.method == 'GET':
         status_filter = request.query_params.get('status')
         search_query = request.query_params.get('search')

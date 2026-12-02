@@ -34,3 +34,7 @@ class TechnicianOnboardingSerializer(serializers.ModelSerializer):
     class Meta:
         model = TechnicianOnboarding
         fields = '__all__'
+        read_only_fields = [
+            'status', 'agreed_rates', 'admin_notes',
+            'email_sent', 'email_sent_at', 'reviewed_at', 'reviewed_by'
+        ]

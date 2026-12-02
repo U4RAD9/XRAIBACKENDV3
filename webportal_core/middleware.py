@@ -191,4 +191,10 @@ class BlockBrowserAPIAccessMiddleware:
                 return HttpResponseForbidden("Unknown user role.")
 
             # 5. Return only permitted data (Handled by passing to the view)
-        return self.get_response(request)
+        response = self.get_response(request)
+        if request.path.startswith('/api/'):
+            response['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+            response['Pragma'] = 'no-cache'
+            response['X-Content-Type-Options'] = 'nosniff'
+            response['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+        return response
