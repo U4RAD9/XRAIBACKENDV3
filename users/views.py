@@ -1921,6 +1921,48 @@ class PartnerProfileViewSet(viewsets.ModelViewSet):
         if not logged_in_user_id or u_type not in PARTNER_BILLING_ADMIN_ROLES:
             raise PermissionDenied("Administrator or Accounts privileges required to modify partner billing profiles.")
 
+    def _sync_missing_partner_profiles(self):
+        """Ensures every User with UserType='Partner' has an auto-linked PartnerProfile."""
+        existing_user_ids = set(PartnerProfile.objects.values_list('user_id', flat=True))
+        all_users = User.objects.select_related('user_type').filter(user_type__isnull=False)
+        created_count = 0
+        for u in all_users:
+            role_name = (u.user_type.user_type_name or '').strip().lower()
+            if role_name == 'partner' and u.id not in existing_user_ids:
+                PartnerProfile.objects.get_or_create(
+                    user=u,
+                    defaults={
+                        'company_name': (u.full_name or u.user_name or f'Partner {u.id}').strip(),
+                        'billing_address': '',
+                        'state_name': '',
+                        'contact_phone': u.mobile_number or '',
+                        'billing_email': u.email or None,
+                        'payment_terms': '15 Days',
+                        'is_active': bool(u.is_active if u.is_active is not None else True),
+                    }
+                )
+                existing_user_ids.add(u.id)
+                created_count += 1
+        return created_count
+
+    def list(self, request, *args, **kwargs):
+        u_type, logged_in_user_id = self._get_role()
+        if logged_in_user_id and u_type in PARTNER_BILLING_ADMIN_ROLES:
+            self._sync_missing_partner_profiles()
+        return super().list(request, *args, **kwargs)
+
+    @action(detail=False, methods=['post'], url_path='sync-partners')
+    def sync_partners(self, request):
+        self._require_billing_admin()
+        created = self._sync_missing_partner_profiles()
+        total = PartnerProfile.objects.filter(user__user_type__user_type_name__iexact='Partner').count()
+        return Response({
+            'Success': True,
+            'created_count': created,
+            'total_partners': total,
+            'Message': f'Synced partners successfully ({created} newly added, {total} total).'
+        }, status=status.HTTP_200_OK)
+
     def perform_create(self, serializer):
         self._require_billing_admin()
         serializer.save()
