@@ -1143,15 +1143,36 @@ def accounts_dashboard_summary(request):
         return auth_err
 
     from decimal import Decimal
+    from datetime import datetime
+    from django.db.models import Q
     from users.models import User, PartnerProfile
 
-    total_partners = PartnerProfile.objects.filter(is_active=True).count()
+    active_partner_profiles = PartnerProfile.objects.filter(is_active=True)
+    total_partners = active_partner_profiles.count()
+    active_partner_user_ids = set(active_partner_profiles.values_list('user_id', flat=True))
     billed_map = _get_billed_booking_map()
     billed_ids = set(billed_map.keys())
 
+    month_param = (request.query_params.get('month') or '').strip()
+    filter_year, filter_month = None, None
+    if month_param:
+        try:
+            dt_m = datetime.strptime(month_param, '%Y-%m')
+            filter_year, filter_month = dt_m.year, dt_m.month
+        except ValueError:
+            pass
+
     billable_partner_bookings = SlotBookingMaster.objects.filter(
-        user__user_type__user_type_name__iexact='Partner'
+        user__user_type__user_type_name__iexact='Partner',
+        user_id__in=active_partner_user_ids
     ).exclude(is_active=False).exclude(status__iexact='Cancelled')
+
+    if filter_year and filter_month:
+        billable_partner_bookings = billable_partner_bookings.filter(
+            Q(slot_booking_datetime__year=filter_year, slot_booking_datetime__month=filter_month) |
+            Q(slot_booking_datetime__isnull=True, created_date__year=filter_year, created_date__month=filter_month)
+        )
+
     unbilled_count = 0
     unbilled_amount = Decimal('0.00')
     for bk in billable_partner_bookings:
@@ -1160,6 +1181,8 @@ def accounts_dashboard_summary(request):
             unbilled_amount += Decimal(str(bk.net_amount or 0))
 
     active_invoices = PartnerInvoice.objects.exclude(status='CANCELLED')
+    if filter_year and filter_month:
+        active_invoices = active_invoices.filter(invoice_date__year=filter_year, invoice_date__month=filter_month)
     total_invoices = active_invoices.count()
     total_billed = sum((inv.total_amount or Decimal('0.00')) for inv in active_invoices)
     total_paid = sum((inv.paid_amount or Decimal('0.00')) for inv in active_invoices)
@@ -1421,6 +1444,13 @@ def accounts_invoices_list(request):
         status_param = request.query_params.get('status')
         if status_param and status_param.upper() != 'ALL':
             qs = qs.filter(status=status_param.upper())
+        month_param = (request.query_params.get('month') or '').strip()
+        if month_param:
+            try:
+                dt_m = datetime.strptime(month_param, '%Y-%m')
+                qs = qs.filter(invoice_date__year=dt_m.year, invoice_date__month=dt_m.month)
+            except ValueError:
+                return Response({"Success": False, "Message": "month must be in YYYY-MM format."}, status=status.HTTP_400_BAD_REQUEST)
         search_q = request.query_params.get('search', '').strip()
         if search_q:
             qs = qs.filter(
@@ -1455,6 +1485,8 @@ def accounts_invoices_list(request):
             ).first()
             if not pp:
                 return Response({"Success": False, "Message": "Partner billing profile not found."}, status=status.HTTP_404_NOT_FOUND)
+            if pp.is_active is False:
+                return Response({"Success": False, "Message": "This client is marked Inactive. Re-activate the client in Billing Profiles before generating invoices."}, status=status.HTTP_400_BAD_REQUEST)
 
             period_from = datetime.strptime(period_from_str, '%Y-%m-%d').date()
             period_to = datetime.strptime(period_to_str, '%Y-%m-%d').date()
