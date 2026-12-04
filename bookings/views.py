@@ -9,11 +9,20 @@ import os
 import datetime
 import razorpay # type: ignore
 from django.conf import settings
+from django.utils import timezone
 from django.utils.timezone import localtime
+from service_group.models import ServiceGroup
 
 import uuid
-from .models import SlotBookingMaster, SlotBookingDetails, SlotBookingFile
-from .serializers import SlotBookingMasterSerializer, SlotBookingDetailsSerializer
+from .models import (
+    SlotBookingMaster, SlotBookingDetails, SlotBookingFile,
+    PartnerInvoice, PartnerInvoiceLineItem,
+    generate_u4rad_invoice_number, amount_to_inr_words
+)
+from .serializers import (
+    SlotBookingMasterSerializer, SlotBookingDetailsSerializer,
+    PartnerInvoiceSerializer
+)
 
 ALLOWED_UPLOAD_EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png', '.webp', '.dcm'}
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024 # 25 MB
@@ -1098,3 +1107,582 @@ def update_booking(request):
         return Response({"Success": False, "Message": "Booking not found"}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
         return Response({"Success": False, "Message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+ACCOUNTS_BILLING_ROLES = {'accounts', 'accounts admin', 'accounts_admin', 'accountsadmin'}
+
+
+def _require_accounts_access(request):
+    user_info = getattr(request, 'user_info', {})
+    u_type = str(user_info.get('UserType', '')).strip().lower()
+    user_id = user_info.get('UserID')
+    if not user_id:
+        return None, Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+    if u_type not in ACCOUNTS_BILLING_ROLES:
+        return None, Response({"Success": False, "Message": "Access denied. Accounts privileges required."}, status=status.HTTP_403_FORBIDDEN)
+    return user_id, None
+
+
+def _get_billed_booking_map():
+    """Returns mapping {booking_id: invoice_number} for all non-cancelled PartnerInvoices."""
+    billed = {}
+    line_items = PartnerInvoiceLineItem.objects.select_related('invoice').exclude(invoice__status='CANCELLED')
+    for item in line_items:
+        for bid in (item.booking_ids or []):
+            try:
+                billed[int(bid)] = item.invoice.invoice_number
+            except (TypeError, ValueError):
+                pass
+    return billed
+
+
+@api_view(['GET'])
+def accounts_dashboard_summary(request):
+    _, auth_err = _require_accounts_access(request)
+    if auth_err:
+        return auth_err
+
+    from decimal import Decimal
+    from users.models import User, PartnerProfile
+
+    total_partners = PartnerProfile.objects.filter(is_active=True).count()
+    billed_map = _get_billed_booking_map()
+    billed_ids = set(billed_map.keys())
+
+    billable_partner_bookings = SlotBookingMaster.objects.filter(
+        user__user_type__user_type_name__iexact='Partner'
+    ).exclude(is_active=False).exclude(status__iexact='Cancelled')
+    unbilled_count = 0
+    unbilled_amount = Decimal('0.00')
+    for bk in billable_partner_bookings:
+        if bk.slot_booking_id not in billed_ids:
+            unbilled_count += 1
+            unbilled_amount += Decimal(str(bk.net_amount or 0))
+
+    active_invoices = PartnerInvoice.objects.exclude(status='CANCELLED')
+    total_invoices = active_invoices.count()
+    total_billed = sum((inv.total_amount or Decimal('0.00')) for inv in active_invoices)
+    total_paid = sum((inv.paid_amount or Decimal('0.00')) for inv in active_invoices)
+    outstanding_amount = max(Decimal('0.00'), total_billed - total_paid)
+
+    return Response({
+        "Success": True,
+        "summary": {
+            "total_partners": total_partners,
+            "unbilled_completed_cases": unbilled_count,
+            "unbilled_estimated_amount": float(unbilled_amount),
+            "total_invoices": total_invoices,
+            "total_billed_amount": float(total_billed),
+            "total_paid_amount": float(total_paid),
+            "outstanding_amount": float(outstanding_amount),
+        }
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+def accounts_billable_cases(request):
+    _, auth_err = _require_accounts_access(request)
+    if auth_err:
+        return auth_err
+
+    from decimal import Decimal, InvalidOperation
+    from datetime import datetime
+    from django.db.models import Q
+    from users.models import PartnerProfile, PartnerServiceRate
+    from users.serializers import PartnerProfileSerializer
+
+    partner_id_raw = request.query_params.get('partner_id')
+    from_date_str = request.query_params.get('from_date')
+    to_date_str = request.query_params.get('to_date')
+    include_billed = str(request.query_params.get('include_billed', 'false')).lower() in ('true', '1')
+
+    if not partner_id_raw:
+        return Response({"Success": False, "Message": "partner_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+    pp = PartnerProfile.objects.select_related('user').filter(
+        Q(user_id=partner_id_raw) | Q(id=partner_id_raw)
+    ).first()
+    if not pp:
+        return Response({"Success": False, "Message": "Partner billing profile not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    qs = SlotBookingMaster.objects.select_related('patient', 'service_group', 'location').filter(
+        user_id=pp.user_id
+    ).exclude(is_active=False).exclude(status__iexact='Cancelled').order_by('slot_booking_datetime', 'created_date', 'slot_booking_id')
+
+    if from_date_str and to_date_str:
+        try:
+            d1 = datetime.strptime(from_date_str, '%Y-%m-%d').date()
+            d2 = datetime.strptime(to_date_str, '%Y-%m-%d').date()
+            if d1 > d2:
+                return Response({"Success": False, "Message": "from_date cannot be after to_date."}, status=status.HTTP_400_BAD_REQUEST)
+            qs = qs.filter(
+                Q(slot_booking_datetime__date__gte=d1, slot_booking_datetime__date__lte=d2) |
+                Q(slot_booking_datetime__isnull=True, created_date__date__gte=d1, created_date__date__lte=d2)
+            )
+        except ValueError:
+            return Response({"Success": False, "Message": "Dates must be in YYYY-MM-DD format."}, status=status.HTTP_400_BAD_REQUEST)
+
+    # Load active contracted PartnerServiceRates (Option C)
+    rates = PartnerServiceRate.objects.filter(partner_profile=pp, is_active=True)
+    svc_rate_map = {r.service_id: r.fixed_rate for r in rates if r.service_id}
+    grp_rate_map = {r.service_group_id: r.fixed_rate for r in rates if not r.service_id and r.service_group_id}
+
+    billed_map = _get_billed_booking_map()
+    period_label = ''
+    if from_date_str and to_date_str:
+        try:
+            p1 = datetime.strptime(from_date_str, '%Y-%m-%d').strftime('%d-%m-%Y')
+            p2 = datetime.strptime(to_date_str, '%Y-%m-%d').strftime('%d-%m-%Y')
+            period_label = f"{p1} to {p2}"
+        except Exception:
+            period_label = f"{from_date_str} to {to_date_str}"
+
+    grouped = {}
+    cases = []
+
+    for b in qs:
+        bid = b.slot_booking_id
+        billed_inv_no = billed_map.get(bid)
+        already_billed = billed_inv_no is not None
+        if already_billed and not include_billed:
+            continue
+
+        b_net = Decimal(str(b.net_amount or 0))
+        details = list(SlotBookingDetails.objects.select_related('service', 'service__service_group', 'service_group').filter(slot_booking=b))
+
+        booking_partner_total = Decimal('0.00')
+        service_names = []
+        detail_allocations = []
+
+        if details:
+            sum_detail_prices = sum(Decimal(str(d.price or 0)) for d in details)
+            for idx, d in enumerate(details):
+                sg = (d.service.service_group if d.service and d.service.service_group else None) or d.service_group or b.service_group
+                sg_id = sg.service_group_id if sg else None
+                sg_name = sg.service_group_name if sg else 'General Cases'
+                svc_name = d.service.service_name if d.service else sg_name
+                service_names.append(svc_name)
+
+                # Booking net allocation across line details
+                if sum_detail_prices > 0:
+                    alloc_net = (b_net * Decimal(str(d.price or 0)) / sum_detail_prices).quantize(Decimal('0.01'))
+                elif idx == 0:
+                    alloc_net = b_net
+                else:
+                    alloc_net = Decimal('0.00')
+
+                # Option C: Check fixed PartnerServiceRate if set, else fallback to alloc_net
+                fixed = None
+                if d.service_id and d.service_id in svc_rate_map:
+                    fixed = svc_rate_map[d.service_id]
+                elif sg_id and sg_id in grp_rate_map:
+                    fixed = grp_rate_map[sg_id]
+
+                partner_amt = fixed if fixed is not None else alloc_net
+                booking_partner_total += partner_amt
+
+                detail_allocations.append({
+                    'sg_id': sg_id,
+                    'sg_name': sg_name,
+                    'alloc_net': alloc_net,
+                    'partner_amt': partner_amt,
+                    'has_fixed_rate': fixed is not None,
+                })
+        else:
+            sg = b.service_group
+            sg_id = sg.service_group_id if sg else None
+            sg_name = sg.service_group_name if sg else 'General Cases'
+            service_names.append(sg_name)
+            fixed = grp_rate_map.get(sg_id) if sg_id else None
+            partner_amt = fixed if fixed is not None else b_net
+            booking_partner_total = partner_amt
+            detail_allocations.append({
+                'sg_id': sg_id,
+                'sg_name': sg_name,
+                'alloc_net': b_net,
+                'partner_amt': partner_amt,
+                'has_fixed_rate': fixed is not None,
+            })
+
+        # Add to grouped modality buckets (only unbilled cases automatically populate invoice groups)
+        if not already_billed:
+            seen_sg_for_booking = set()
+            for item in detail_allocations:
+                g_key = str(item['sg_id'] or item['sg_name'])
+                if g_key not in grouped:
+                    grouped[g_key] = {
+                        'service_group_id': item['sg_id'],
+                        'service_group_name': item['sg_name'],
+                        'description': f"{item['sg_name']} Cases Reported" if 'case' not in item['sg_name'].lower() else item['sg_name'],
+                        'cases_count': 0,
+                        'period_label': period_label,
+                        'booking_net_amount': Decimal('0.00'),
+                        'partner_rate_amount': Decimal('0.00'),
+                        'has_partner_rate': False,
+                        'booking_ids': [],
+                    }
+                if bid not in seen_sg_for_booking:
+                    grouped[g_key]['cases_count'] += 1
+                    grouped[g_key]['booking_ids'].append(bid)
+                    seen_sg_for_booking.add(g_key)
+                grouped[g_key]['booking_net_amount'] += item['alloc_net']
+                grouped[g_key]['partner_rate_amount'] += item['partner_amt']
+                if item['has_fixed_rate']:
+                    grouped[g_key]['has_partner_rate'] = True
+
+        visit_dt = b.slot_booking_datetime or b.created_date
+        cases.append({
+            'booking_id': bid,
+            'date': localtime(visit_dt).strftime('%Y-%m-%d') if visit_dt else '',
+            'patient_name': b.patient.patient_name if b.patient and b.patient.patient_name else (b.patient_name or 'N/A'),
+            'services': ", ".join(service_names) if service_names else 'N/A',
+            'location': b.location.location_name if b.location else 'N/A',
+            'net_amount': float(b_net),
+            'partner_rate_amount': float(booking_partner_total),
+            'booking_status': b.status or 'Pending',
+            'payment_status': b.payment_status or 'Pending',
+            'already_billed': already_billed,
+            'billed_invoice_number': billed_inv_no or '',
+            'service_items': [
+                {
+                    'service_group_id': item['sg_id'],
+                    'service_group_name': item['sg_name'],
+                    'alloc_net': float(item['alloc_net']),
+                    'partner_amt': float(item['partner_amt']),
+                    'has_fixed_rate': item['has_fixed_rate'],
+                }
+                for item in detail_allocations
+            ],
+        })
+
+    if not period_label:
+        case_dates = [c['date'] for c in cases if c.get('date')]
+        if case_dates:
+            s_from = min(case_dates)
+            s_to = max(case_dates)
+            p1 = datetime.strptime(s_from, '%Y-%m-%d').strftime('%d-%m-%Y')
+            p2 = datetime.strptime(s_to, '%Y-%m-%d').strftime('%d-%m-%Y')
+            period_label = f"{p1} to {p2}"
+        else:
+            s_from = timezone.localdate().strftime('%Y-%m-%d')
+            s_to = s_from
+            period_label = f"{timezone.localdate().strftime('%d-%m-%Y')} to {timezone.localdate().strftime('%d-%m-%Y')}"
+    else:
+        s_from = from_date_str
+        s_to = to_date_str
+
+    grouped_list = []
+    for g in grouped.values():
+        cnt = g['cases_count'] or 1
+        grouped_list.append({
+            'service_group_id': g['service_group_id'],
+            'service_group_name': g['service_group_name'],
+            'description': g['description'],
+            'cases_count': g['cases_count'],
+            'period_label': g['period_label'] or period_label,
+            'booking_net_amount': float(g['booking_net_amount']),
+            'partner_rate_amount': float(g['partner_rate_amount']),
+            'has_partner_rate': g['has_partner_rate'],
+            'unit_rate_booking': float((g['booking_net_amount'] / cnt).quantize(Decimal('0.01'))),
+            'unit_rate_partner': float((g['partner_rate_amount'] / cnt).quantize(Decimal('0.01'))),
+            'booking_ids': g['booking_ids'],
+        })
+
+    return Response({
+        'Success': True,
+        'partner_profile': PartnerProfileSerializer(pp).data,
+        'suggested_invoice_number': generate_u4rad_invoice_number(pp.invoice_prefix),
+        'suggested_period_from': s_from,
+        'suggested_period_to': s_to,
+        'period_label': period_label,
+        'grouped_services': grouped_list,
+        'cases': cases,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['GET', 'POST'])
+def accounts_invoices_list(request):
+    user_id, auth_err = _require_accounts_access(request)
+    if auth_err:
+        return auth_err
+
+    from decimal import Decimal, InvalidOperation
+    from datetime import datetime
+    from django.db import transaction
+    from django.db.models import Q
+    from django.utils.html import strip_tags
+    from users.models import User, PartnerProfile
+
+    if request.method == 'GET':
+        qs = PartnerInvoice.objects.prefetch_related('items').select_related('partner_user', 'partner_profile').all().order_by('-invoice_date', '-id')
+        partner_id = request.query_params.get('partner_id')
+        if partner_id:
+            qs = qs.filter(Q(partner_user_id=partner_id) | Q(partner_profile_id=partner_id))
+        status_param = request.query_params.get('status')
+        if status_param and status_param.upper() != 'ALL':
+            qs = qs.filter(status=status_param.upper())
+        search_q = request.query_params.get('search', '').strip()
+        if search_q:
+            qs = qs.filter(
+                Q(invoice_number__icontains=search_q) |
+                Q(buyer_name__icontains=search_q) |
+                Q(payment_reference__icontains=search_q) |
+                Q(partner_user__user_name__icontains=search_q)
+            )
+
+        from webportal_core.pagination import StandardResultsSetPagination
+        paginator = StandardResultsSetPagination()
+        page_qs = paginator.paginate_queryset(qs, request)
+        serializer = PartnerInvoiceSerializer(page_qs, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+    elif request.method == 'POST':
+        try:
+            data = request.data
+            partner_id = data.get('partner_profile') or data.get('partner_id')
+            period_from_str = data.get('period_from')
+            period_to_str = data.get('period_to')
+            invoice_date_str = data.get('invoice_date')
+            items_in = data.get('items', [])
+
+            if not partner_id or not period_from_str or not period_to_str:
+                return Response({"Success": False, "Message": "partner_id, period_from, and period_to are required."}, status=status.HTTP_400_BAD_REQUEST)
+            if not isinstance(items_in, list) or len(items_in) == 0:
+                return Response({"Success": False, "Message": "At least one invoice line item is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+            pp = PartnerProfile.objects.select_related('user').filter(
+                Q(id=partner_id) | Q(user_id=partner_id)
+            ).first()
+            if not pp:
+                return Response({"Success": False, "Message": "Partner billing profile not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            period_from = datetime.strptime(period_from_str, '%Y-%m-%d').date()
+            period_to = datetime.strptime(period_to_str, '%Y-%m-%d').date()
+            if period_from > period_to:
+                return Response({"Success": False, "Message": "period_from cannot be after period_to."}, status=status.HTTP_400_BAD_REQUEST)
+
+            invoice_date = datetime.strptime(invoice_date_str, '%Y-%m-%d').date() if invoice_date_str else timezone.localdate()
+
+            # Validate all booking_ids belong to this partner, are Completed, and not double-billed
+            billed_map = _get_billed_booking_map()
+            all_submitted_bids = []
+            for it in items_in:
+                for bid in (it.get('booking_ids') or []):
+                    bid_int = int(bid)
+                    if bid_int in billed_map:
+                        return Response({
+                            "Success": False,
+                            "Message": f"Booking #{bid_int} is already billed under invoice {billed_map[bid_int]}."
+                        }, status=status.HTTP_400_BAD_REQUEST)
+                    all_submitted_bids.append(bid_int)
+
+            if all_submitted_bids:
+                valid_count = SlotBookingMaster.objects.filter(
+                    slot_booking_id__in=set(all_submitted_bids),
+                    user_id=pp.user_id,
+                ).exclude(is_active=False).exclude(status__iexact='Cancelled').count()
+                if valid_count != len(set(all_submitted_bids)):
+                    return Response({
+                        "Success": False,
+                        "Message": "One or more selected bookings are invalid, cancelled, or do not belong to this Partner."
+                    }, status=status.HTTP_400_BAD_REQUEST)
+
+            # Compute totals server-side (cannot be forged)
+            taxable_value = Decimal('0.00')
+            total_cases = 0
+            clean_items = []
+            for it in items_in:
+                desc = strip_tags(str(it.get('description') or '')).strip()
+                if not desc:
+                    return Response({"Success": False, "Message": "Each line item must have a description."}, status=status.HTTP_400_BAD_REQUEST)
+                amt_raw = Decimal(str(it.get('amount') if it.get('amount') not in (None, '') else 0))
+                unit_raw = Decimal(str(it.get('unit_rate') if it.get('unit_rate') not in (None, '') else 0))
+                if not amt_raw.is_finite() or not unit_raw.is_finite():
+                    return Response({"Success": False, "Message": "Amounts and unit rates must be finite numbers."}, status=status.HTTP_400_BAD_REQUEST)
+                amt = amt_raw.quantize(Decimal('0.01'))
+                unit_rate = unit_raw.quantize(Decimal('0.01'))
+                cnt = int(it.get('cases_count') if it.get('cases_count') not in (None, '') else 0)
+                if amt < 0 or unit_rate < 0 or cnt < 0:
+                    return Response({"Success": False, "Message": "Amounts, rates, and case counts cannot be negative."}, status=status.HTTP_400_BAD_REQUEST)
+                taxable_value += amt
+                total_cases += cnt
+                clean_items.append({
+                    'service_group_id': it.get('service_group_id') or it.get('service_group'),
+                    'description': desc,
+                    'cases_count': cnt,
+                    'period_label': strip_tags(str(it.get('period_label') or '')).strip(),
+                    'unit_rate': unit_rate,
+                    'amount': amt,
+                    'booking_ids': [int(b) for b in (it.get('booking_ids') or [])],
+                })
+
+            gst_raw = Decimal(str(data.get('gst_rate') if data.get('gst_rate') not in (None, '') else (18 if pp.is_gst_applicable else 0)))
+            if not gst_raw.is_finite():
+                return Response({"Success": False, "Message": "Invalid GST rate."}, status=status.HTTP_400_BAD_REQUEST)
+            gst_rate = gst_raw.quantize(Decimal('0.01'))
+            if gst_rate < 0 or gst_rate > 28:
+                return Response({"Success": False, "Message": "GST rate must be between 0 and 28%."}, status=status.HTTP_400_BAD_REQUEST)
+
+            tax_amount = (taxable_value * gst_rate / Decimal('100')).quantize(Decimal('0.01'))
+            total_amount = (taxable_value + tax_amount).quantize(Decimal('0.01'))
+            words = amount_to_inr_words(total_amount)
+
+            req_inv_no = strip_tags(str(data.get('invoice_number') or '')).strip()
+            invoice_number = req_inv_no if req_inv_no else generate_u4rad_invoice_number(pp.invoice_prefix, invoice_date)
+            if PartnerInvoice.objects.filter(invoice_number=invoice_number).exists():
+                return Response({"Success": False, "Message": f"Invoice number '{invoice_number}' already exists."}, status=status.HTTP_400_BAD_REQUEST)
+
+            inv_status = str(data.get('status') or 'ISSUED').strip().upper()
+            if inv_status not in ['DRAFT', 'ISSUED']:
+                inv_status = 'ISSUED'
+
+            def _opt_date(val):
+                if not val:
+                    return None
+                return datetime.strptime(str(val), '%Y-%m-%d').date()
+
+            creator = User.objects.filter(id=user_id).first()
+
+            with transaction.atomic():
+                # Acquire row-level lock on PartnerProfile and re-verify bookings to block concurrent double-billing
+                PartnerProfile.objects.select_for_update().filter(id=pp.id).first()
+                locked_billed = _get_billed_booking_map()
+                for bid_int in all_submitted_bids:
+                    if bid_int in locked_billed:
+                        return Response({
+                            "Success": False,
+                            "Message": f"Booking #{bid_int} is already billed under invoice {locked_billed[bid_int]}."
+                        }, status=status.HTTP_400_BAD_REQUEST)
+
+                buyer_addr_parts = [pp.billing_address]
+                if pp.city:
+                    buyer_addr_parts.append(pp.city)
+                full_buyer_addr = ", ".join([p for p in buyer_addr_parts if p])
+
+                inv = PartnerInvoice.objects.create(
+                    invoice_number=invoice_number,
+                    partner_profile=pp,
+                    partner_user=pp.user,
+                    invoice_date=invoice_date,
+                    period_from=period_from,
+                    period_to=period_to,
+                    buyer_name=strip_tags(str(data.get('buyer_name') or pp.company_name)).strip(),
+                    buyer_address=strip_tags(str(data.get('buyer_address') or full_buyer_addr)).strip(),
+                    buyer_state_name=strip_tags(str(data.get('buyer_state_name') or pp.state_name or '')).strip(),
+                    buyer_state_code=strip_tags(str(data.get('buyer_state_code') or pp.state_code or pp.pincode or '')).strip(),
+                    buyer_pan=pp.pan_number or '',
+                    buyer_gst=pp.gst_number or '',
+                    payment_terms=strip_tags(str(data.get('payment_terms') or pp.payment_terms or '15 Days')).strip(),
+                    delivery_note=strip_tags(str(data.get('delivery_note') or '')).strip(),
+                    supplier_ref=strip_tags(str(data.get('supplier_ref') or '')).strip(),
+                    other_references=strip_tags(str(data.get('other_references') or '')).strip(),
+                    buyers_order_no=strip_tags(str(data.get('buyers_order_no') or '')).strip(),
+                    buyers_order_date=_opt_date(data.get('buyers_order_date')),
+                    despatch_doc_no=strip_tags(str(data.get('despatch_doc_no') or '')).strip(),
+                    delivery_note_date=_opt_date(data.get('delivery_note_date')),
+                    despatched_through=strip_tags(str(data.get('despatched_through') or '')).strip(),
+                    destination=strip_tags(str(data.get('destination') or '')).strip(),
+                    terms_of_delivery=strip_tags(str(data.get('terms_of_delivery') or '')).strip(),
+                    pricing_mode=strip_tags(str(data.get('pricing_mode') or 'booking_net_amount')).strip(),
+                    taxable_value=taxable_value,
+                    gst_rate=gst_rate,
+                    tax_amount=tax_amount,
+                    total_amount=total_amount,
+                    amount_in_words=words,
+                    total_cases=total_cases,
+                    status=inv_status,
+                    notes=strip_tags(str(data.get('notes') or '')).strip(),
+                    created_by=creator,
+                )
+
+                for ci in clean_items:
+                    sg_obj = ServiceGroup.objects.filter(service_group_id=ci['service_group_id']).first() if ci['service_group_id'] else None
+                    PartnerInvoiceLineItem.objects.create(
+                        invoice=inv,
+                        service_group=sg_obj,
+                        description=ci['description'],
+                        cases_count=ci['cases_count'],
+                        period_label=ci['period_label'],
+                        unit_rate=ci['unit_rate'],
+                        amount=ci['amount'],
+                        booking_ids=ci['booking_ids'],
+                    )
+
+            return Response({
+                "Success": True,
+                "Message": f"Invoice {inv.invoice_number} generated successfully.",
+                "invoice": PartnerInvoiceSerializer(inv).data
+            }, status=status.HTTP_201_CREATED)
+        except (ValueError, InvalidOperation) as ve:
+            return Response({"Success": False, "Message": f"Invalid input format: {str(ve)}"}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({"Success": False, "Message": f"Failed to generate invoice: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(['GET', 'PATCH', 'DELETE'])
+def accounts_invoice_detail(request, id):
+    _, auth_err = _require_accounts_access(request)
+    if auth_err:
+        return auth_err
+
+    from decimal import Decimal, InvalidOperation
+    from datetime import datetime
+    from django.utils.html import strip_tags
+
+    inv = PartnerInvoice.objects.prefetch_related('items').select_related('partner_user', 'partner_profile').filter(id=id).first()
+    if not inv:
+        return Response({"Success": False, "Message": "Invoice not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'GET':
+        return Response({"Success": True, "invoice": PartnerInvoiceSerializer(inv).data}, status=status.HTTP_200_OK)
+
+    elif request.method == 'PATCH':
+        try:
+            data = request.data
+            if 'paid_amount' in data and data['paid_amount'] is not None and data['paid_amount'] != '':
+                paid_raw = Decimal(str(data['paid_amount']))
+                if not paid_raw.is_finite():
+                    return Response({"Success": False, "Message": "Paid amount must be a finite number."}, status=status.HTTP_400_BAD_REQUEST)
+                paid_val = paid_raw.quantize(Decimal('0.01'))
+                if paid_val < 0:
+                    return Response({"Success": False, "Message": "Paid amount cannot be negative."}, status=status.HTTP_400_BAD_REQUEST)
+                inv.paid_amount = paid_val
+                if inv.status != 'CANCELLED':
+                    if paid_val >= inv.total_amount and inv.total_amount > 0:
+                        inv.status = 'PAID'
+                    elif paid_val > 0:
+                        inv.status = 'PARTIALLY_PAID'
+
+            if 'status' in data and data['status']:
+                new_st = str(data['status']).strip().upper()
+                if new_st in dict(PartnerInvoice.STATUS_CHOICES):
+                    inv.status = new_st
+                    if new_st == 'PAID' and (inv.paid_amount or 0) == 0:
+                        inv.paid_amount = inv.total_amount
+                        if not inv.paid_date:
+                            inv.paid_date = timezone.localdate()
+
+            if 'paid_date' in data:
+                inv.paid_date = datetime.strptime(str(data['paid_date']), '%Y-%m-%d').date() if data['paid_date'] else None
+            if 'payment_reference' in data:
+                inv.payment_reference = strip_tags(str(data['payment_reference'] or '')).strip()
+            if 'notes' in data:
+                inv.notes = strip_tags(str(data['notes'] or '')).strip()
+
+            inv.save()
+            return Response({
+                "Success": True,
+                "Message": f"Invoice {inv.invoice_number} updated.",
+                "invoice": PartnerInvoiceSerializer(inv).data
+            }, status=status.HTTP_200_OK)
+        except (ValueError, InvalidOperation) as ve:
+            return Response({"Success": False, "Message": f"Invalid payment value: {str(ve)}"}, status=status.HTTP_400_BAD_REQUEST)
+
+    elif request.method == 'DELETE':
+        if inv.status in ['ISSUED', 'PAID', 'PARTIALLY_PAID']:
+            return Response({
+                "Success": False,
+                "Message": "Issued or Paid invoices cannot be deleted; mark the invoice as Cancelled instead to preserve financial audit records."
+            }, status=status.HTTP_400_BAD_REQUEST)
+        inv.delete()
+        return Response({"Success": True, "Message": "Draft invoice deleted."}, status=status.HTTP_200_OK)

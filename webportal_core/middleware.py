@@ -75,11 +75,13 @@ class BlockBrowserAPIAccessMiddleware:
                     return HttpResponseForbidden("You do not have permission to access this resource.")
             
             elif user_type == 'admin':
-                # Admins have access to operational resources, but not SuperAdmin consent governance or Consultant Admin
+                # Admins have access to operational resources, but not SuperAdmin, Consultant Admin, or Accounts Billing
                 if request.path.startswith('/api/dpdp-consents'):
                     return HttpResponseForbidden("SuperAdmin access required.")
                 if request.path.startswith('/api/consultant/submissions'):
                     return HttpResponseForbidden("Consultant Admin access required.")
+                if request.path.startswith('/api/accounts'):
+                    return HttpResponseForbidden("Accounts access required.")
                 pass
 
             elif user_type == 'superadmin':
@@ -159,6 +161,26 @@ class BlockBrowserAPIAccessMiddleware:
                 if not is_allowed:
                     return HttpResponseForbidden("You do not have permission to access this resource.")
             
+            elif user_type in ['accounts', 'accounts admin', 'accounts_admin', 'accountsadmin']:
+                # Dedicated Accounts & Billing role: manages partner billing profiles, service rates, and completed booking invoices
+                allowed_paths = [
+                    '/api/accounts',
+                    '/api/partner-profiles',
+                    '/api/partner-service-rates',
+                    '/api/booking',
+                    '/api/locations',
+                    '/api/service-groups',
+                    '/api/services',
+                    '/api/price-rate-master',
+                    '/api/offer-master',
+                    '/api/users',
+                    '/api/user-types',
+                    '/api/tracking'
+                ]
+                is_allowed = any(request.path.startswith(path) for path in allowed_paths)
+                if not is_allowed:
+                    return HttpResponseForbidden("Accounts role does not have permission to access this resource.")
+
             elif user_type == 'partner':
                 # Allowed paths for Partner
                 allowed_paths = [
@@ -167,17 +189,18 @@ class BlockBrowserAPIAccessMiddleware:
                     '/api/locations',
                     '/api/service-groups',
                     '/api/services',
-                    '/api/patients',
                     '/api/offer-master',
                     '/api/user-types',
+                    '/api/patients',
+                    '/api/partner-profiles',
                     '/api/tracking'
                 ]
                 
                 is_allowed = False
                 for path in allowed_paths:
                     if request.path.startswith(path):
-                        # For master tables, partners can only read (GET)
-                        if path in ['/api/locations', '/api/service-groups', '/api/services', '/api/offer-master', '/api/user-types']:
+                        # For master tables and partner billing profile, partners can only read (GET)
+                        if path in ['/api/locations', '/api/service-groups', '/api/services', '/api/offer-master', '/api/user-types', '/api/partner-profiles']:
                             if request.method == 'GET':
                                 is_allowed = True
                         else:

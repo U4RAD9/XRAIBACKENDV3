@@ -31,9 +31,15 @@ def send_sms_background(url, headers, payload):
         print(f"Error sending SMS: {e}")
 
 from user_type.models import UserType
-from .serializers import UserSerializer, UserLocationHistorySerializer, DPDPConsentLogSerializer, TechnicianOnboardingSerializer
+from .serializers import (
+    UserSerializer, UserLocationHistorySerializer, DPDPConsentLogSerializer,
+    TechnicianOnboardingSerializer, PartnerProfileSerializer, PartnerServiceRateSerializer
+)
 from otp_master.models import OtpMaster
-from .models import User, UserLocationHistory, DPDPConsentLog, generate_consent_id, ConsultantExamResponse, TechnicianOnboarding
+from .models import (
+    User, UserLocationHistory, DPDPConsentLog, generate_consent_id,
+    ConsultantExamResponse, TechnicianOnboarding, PartnerProfile, PartnerServiceRate
+)
 
 from django.core.cache import cache
 
@@ -1868,3 +1874,153 @@ def admin_technician_onboardings(request):
             }, status=status.HTTP_200_OK)
         except TechnicianOnboarding.DoesNotExist:
             return Response({'Success': False, 'Message': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
+
+
+PARTNER_BILLING_ADMIN_ROLES = {'admin', 'superadmin', 'accounts', 'accounts admin', 'accounts_admin', 'accountsadmin'}
+
+
+class PartnerProfileViewSet(viewsets.ModelViewSet):
+    """
+    Manages Partner / Client billing profiles (Company Name, Billing Address, State, Encrypted PAN/GST, Payment Terms).
+    Restricted strictly to Admin, SuperAdmin, and Accounts roles (Partners have read-only access to own profile).
+    """
+    queryset = PartnerProfile.objects.select_related('user').prefetch_related('service_rates').all().order_by('company_name')
+    serializer_class = PartnerProfileSerializer
+    pagination_class = StandardResultsSetPagination
+    filter_backends = [filters.SearchFilter]
+    search_fields = ['company_name', 'user__user_name', 'user__full_name', 'city', 'state_name', 'contact_person']
+
+    def _get_role(self):
+        user_info = getattr(self.request, 'user_info', {})
+        return str(user_info.get('UserType', '')).strip().lower(), user_info.get('UserID')
+
+    def get_queryset(self):
+        u_type, logged_in_user_id = self._get_role()
+        qs = PartnerProfile.objects.select_related('user').prefetch_related('service_rates').all().order_by('company_name')
+
+        if not logged_in_user_id:
+            return qs.none()
+
+        if u_type in PARTNER_BILLING_ADMIN_ROLES:
+            user_id_param = self.request.query_params.get('user_id')
+            if user_id_param:
+                qs = qs.filter(user_id=user_id_param)
+            is_active_param = self.request.query_params.get('is_active')
+            if is_active_param is not None and is_active_param != '':
+                qs = qs.filter(is_active=str(is_active_param).lower() in ('true', '1'))
+            return qs
+
+        if u_type == 'partner':
+            return qs.filter(user_id=logged_in_user_id)
+
+        return qs.none()
+
+    def _require_billing_admin(self):
+        from rest_framework.exceptions import PermissionDenied
+        u_type, logged_in_user_id = self._get_role()
+        if not logged_in_user_id or u_type not in PARTNER_BILLING_ADMIN_ROLES:
+            raise PermissionDenied("Administrator or Accounts privileges required to modify partner billing profiles.")
+
+    def perform_create(self, serializer):
+        self._require_billing_admin()
+        serializer.save()
+
+    def create(self, request, *args, **kwargs):
+        self._require_billing_admin()
+        user_id = request.data.get('user')
+        if user_id:
+            existing = PartnerProfile.objects.filter(user_id=user_id).first()
+            if existing:
+                serializer = self.get_serializer(existing, data=request.data, partial=True)
+                serializer.is_valid(raise_exception=True)
+                self.perform_update(serializer)
+                return Response(serializer.data, status=status.HTTP_200_OK)
+        return super().create(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        self._require_billing_admin()
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        self._require_billing_admin()
+        instance.delete()
+
+    @action(detail=False, methods=['get'], url_path='available-partners')
+    def available_partners(self, request):
+        """
+        Returns all User accounts with UserType='Partner' and shows whether each has a billing profile configured.
+        """
+        u_type, logged_in_user_id = self._get_role()
+        if not logged_in_user_id or u_type not in PARTNER_BILLING_ADMIN_ROLES:
+            return Response({"Success": False, "Message": "Access denied. Administrator or Accounts privileges required."}, status=status.HTTP_403_FORBIDDEN)
+
+        partners = User.objects.select_related('user_type').filter(
+            user_type__user_type_name__iexact='Partner'
+        ).order_by('-id')
+        existing_profiles = {
+            pp.user_id: pp for pp in PartnerProfile.objects.all()
+        }
+
+        items = []
+        for u in partners:
+            pp = existing_profiles.get(u.id)
+            items.append({
+                'user_id': u.id,
+                'user_name': u.user_name,
+                'full_name': u.full_name or u.user_name,
+                'mobile_number': u.mobile_number or '',
+                'email': u.email or '',
+                'is_active': u.is_active,
+                'has_profile': pp is not None,
+                'profile_id': pp.id if pp else None,
+                'company_name': pp.company_name if pp else '',
+                'state_name': pp.state_name if pp else '',
+                'payment_terms': pp.payment_terms if pp else '15 Days',
+            })
+
+        return Response({'Success': True, 'partners': items}, status=status.HTTP_200_OK)
+
+
+class PartnerServiceRateViewSet(viewsets.ModelViewSet):
+    """
+    Manages optional per-partner contracted rates (Option C pricing).
+    """
+    queryset = PartnerServiceRate.objects.select_related('partner_profile', 'service_group', 'service').all()
+    serializer_class = PartnerServiceRateSerializer
+    pagination_class = StandardResultsSetPagination
+
+    def _get_role(self):
+        user_info = getattr(self.request, 'user_info', {})
+        return str(user_info.get('UserType', '')).strip().lower(), user_info.get('UserID')
+
+    def get_queryset(self):
+        u_type, logged_in_user_id = self._get_role()
+        qs = PartnerServiceRate.objects.select_related('partner_profile', 'service_group', 'service').all()
+        if not logged_in_user_id:
+            return qs.none()
+        if u_type in PARTNER_BILLING_ADMIN_ROLES:
+            pp_id = self.request.query_params.get('partner_profile')
+            if pp_id:
+                qs = qs.filter(partner_profile_id=pp_id)
+            return qs
+        if u_type == 'partner':
+            return qs.filter(partner_profile__user_id=logged_in_user_id)
+        return qs.none()
+
+    def _require_billing_admin(self):
+        from rest_framework.exceptions import PermissionDenied
+        u_type, logged_in_user_id = self._get_role()
+        if not logged_in_user_id or u_type not in PARTNER_BILLING_ADMIN_ROLES:
+            raise PermissionDenied("Administrator or Accounts privileges required to modify partner service rates.")
+
+    def perform_create(self, serializer):
+        self._require_billing_admin()
+        serializer.save()
+
+    def perform_update(self, serializer):
+        self._require_billing_admin()
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        self._require_billing_admin()
+        instance.delete()

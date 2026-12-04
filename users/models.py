@@ -387,3 +387,189 @@ class TechnicianOnboarding(models.Model):
 
     def __str__(self):
         return f"{self.full_name} ({self.mobile_number}) - {self.status}"
+
+
+class EncryptedCharField(models.TextField):
+    """
+    Transparently encrypts sensitive strings at rest in the database (PAN, GSTIN)
+    using authenticated encryption (`users.crypto`) while presenting cleanly in ORM/Admin.
+    """
+    def from_db_value(self, value, expression, connection):
+        if value is None:
+            return value
+        from .crypto import decrypt_value
+        return decrypt_value(value)
+
+    def to_python(self, value):
+        if value is None or not isinstance(value, str):
+            return value
+        if value.startswith('encv1:'):
+            from .crypto import decrypt_value
+            return decrypt_value(value)
+        return value
+
+    def get_prep_value(self, value):
+        val = super().get_prep_value(value)
+        if val is None or val == '':
+            return val
+        from .crypto import encrypt_value
+        return encrypt_value(val)
+
+    def formfield(self, **kwargs):
+        from django import forms
+        defaults = {'widget': forms.TextInput(attrs={'class': 'vTextField'})}
+        defaults.update(kwargs)
+        return super().formfield(**defaults)
+
+
+class PartnerProfile(models.Model):
+    """
+    Billing, Tax, and Invoice Buyer details for Partner clients.
+    Linked 1-to-1 with a Partner login account (`User` with user_type='Partner').
+    Sensitive tax numbers (PAN, GSTIN) are encrypted at rest in the database.
+    """
+    id = models.AutoField(primary_key=True)
+    user = models.OneToOneField(
+        'users.User',
+        on_delete=models.CASCADE,
+        related_name='partner_profile',
+        limit_choices_to={'user_type__user_type_name__iexact': 'Partner'},
+        help_text="Select the Partner login account for this billing client"
+    )
+    company_name = models.CharField(
+        max_length=255,
+        help_text="Buyer / Client Legal Name shown on Invoice (e.g. Guardian Angel Homecare)"
+    )
+    billing_address = models.TextField(
+        blank=True,
+        default='',
+        help_text="Full billing street address"
+    )
+    city = models.CharField(max_length=100, blank=True, null=True)
+    state_name = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        help_text="State Name (e.g. Kerala, Haryana, Karnataka)"
+    )
+    state_code = models.CharField(
+        max_length=20,
+        blank=True,
+        null=True,
+        help_text="GST State Code / Pincode shown as State Code on Invoice"
+    )
+    pincode = models.CharField(max_length=20, blank=True, null=True)
+    pan_number = EncryptedCharField(
+        blank=True,
+        null=True,
+        help_text="10-character PAN (Stored encrypted in DB)"
+    )
+    gst_number = EncryptedCharField(
+        blank=True,
+        null=True,
+        help_text="15-character GSTIN (Stored encrypted in DB; leave blank if unregistered)"
+    )
+    is_gst_applicable = models.BooleanField(
+        default=False,
+        help_text="Keep unchecked for GST-exempt diagnostic reporting (Tax Amount: NIL)"
+    )
+    contact_person = models.CharField(max_length=200, blank=True, null=True)
+    contact_phone = models.CharField(max_length=20, blank=True, null=True)
+    billing_email = models.EmailField(blank=True, null=True)
+    payment_terms = models.CharField(
+        max_length=100,
+        default='15 Days',
+        help_text="Mode/Terms of Payment shown on Invoice (e.g. 15 Days, 30 Days)"
+    )
+    invoice_prefix = models.CharField(
+        max_length=50,
+        blank=True,
+        null=True,
+        help_text="Optional custom invoice series prefix (defaults to U4RAD/X/...)"
+    )
+    notes = models.TextField(blank=True, null=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'partner_profiles'
+        verbose_name = 'Partner / Client Billing Profile'
+        verbose_name_plural = 'Partner / Client Billing Profiles'
+        ordering = ['company_name']
+
+    def __str__(self):
+        return f"{self.company_name} (@{self.user.user_name})"
+
+
+class PartnerServiceRate(models.Model):
+    """
+    Optional contracted per-case rate overrides for a Partner (used when billing Option C is selected;
+    otherwise Accounts invoicing defaults to each completed booking's net_amount).
+    """
+    id = models.AutoField(primary_key=True)
+    partner_profile = models.ForeignKey(
+        PartnerProfile,
+        on_delete=models.CASCADE,
+        related_name='service_rates'
+    )
+    service_group = models.ForeignKey(
+        'service_group.ServiceGroup',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True
+    )
+    service = models.ForeignKey(
+        'services.Service',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True
+    )
+    fixed_rate = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        help_text="Agreed fixed rate per completed case for this partner (INR)"
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'partner_service_rates'
+        verbose_name = 'Partner Service Rate'
+        verbose_name_plural = 'Partner Service Rates'
+        ordering = ['partner_profile', 'service_group']
+
+    def __str__(self):
+        label = (
+            self.service.service_name if self.service
+            else (self.service_group.service_group_name if self.service_group else 'All Services')
+        )
+        return f"{self.partner_profile.company_name} - {label}: ₹{self.fixed_rate}"
+
+
+from django.db.models.signals import post_save
+from django.dispatch import receiver
+
+
+@receiver(post_save, sender=User)
+def ensure_partner_profile_for_partner_user(sender, instance, **kwargs):
+    """
+    Automatically creates a linked PartnerProfile whenever a User is created
+    (or updated) with UserType = 'Partner', so every client immediately
+    appears in Partner / Client Billing Profiles without manual setup.
+    """
+    role_name = (instance.user_type.user_type_name if instance.user_type else '').strip().lower()
+    if role_name == 'partner':
+        PartnerProfile.objects.get_or_create(
+            user=instance,
+            defaults={
+                'company_name': instance.full_name or instance.user_name,
+                'billing_address': '',
+                'state_name': '',
+                'contact_phone': instance.mobile_number or '',
+                'billing_email': instance.email or None,
+                'payment_terms': '15 Days',
+                'is_active': instance.is_active,
+            }
+        )

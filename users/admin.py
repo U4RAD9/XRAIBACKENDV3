@@ -1,6 +1,8 @@
 import json
+import re
 from django import forms
 from django.contrib import admin
+from .crypto import mask_sensitive
 from .models import (
     User,
     LegacyPermission,
@@ -9,6 +11,8 @@ from .models import (
     DPDPConsentLog,
     ConsultantExamResponse,
     TechnicianOnboarding,
+    PartnerProfile,
+    PartnerServiceRate,
 )
 
 
@@ -263,5 +267,84 @@ class TechnicianOnboardingAdmin(admin.ModelAdmin):
     )
     readonly_fields = ("created_at", "updated_at")
     ordering = ("-created_at",)
+
+
+class PartnerProfileAdminForm(forms.ModelForm):
+    class Meta:
+        model = PartnerProfile
+        fields = '__all__'
+
+    def clean_pan_number(self):
+        pan = (self.cleaned_data.get('pan_number') or '').strip().upper()
+        if pan and not re.match(r'^[A-Z]{5}[0-9]{4}[A-Z]$', pan):
+            raise forms.ValidationError("Invalid PAN format. Expected 10 characters like AADCU5592R.")
+        return pan or None
+
+    def clean_gst_number(self):
+        gst = (self.cleaned_data.get('gst_number') or '').strip().upper()
+        if gst and not re.match(r'^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$', gst):
+            raise forms.ValidationError("Invalid GSTIN format. Expected 15 characters like 06AADCU5592R1ZH.")
+        return gst or None
+
+
+class PartnerServiceRateInline(admin.TabularInline):
+    model = PartnerServiceRate
+    extra = 1
+    fields = ("service_group", "service", "fixed_rate", "is_active")
+
+
+@admin.register(PartnerProfile)
+class PartnerProfileAdmin(admin.ModelAdmin):
+    form = PartnerProfileAdminForm
+    inlines = [PartnerServiceRateInline]
+    list_display = (
+        "id",
+        "company_name",
+        "get_partner_username",
+        "state_name",
+        "pincode",
+        "get_masked_pan",
+        "get_masked_gst",
+        "payment_terms",
+        "is_active",
+        "updated_at",
+    )
+    list_filter = ("is_active", "is_gst_applicable", "state_name", "payment_terms")
+    search_fields = (
+        "company_name",
+        "user__user_name",
+        "user__full_name",
+        "user__mobile_number",
+        "city",
+        "state_name",
+        "pincode",
+        "contact_person",
+    )
+    readonly_fields = ("created_at", "updated_at")
+    ordering = ("company_name",)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == "user":
+            kwargs["queryset"] = User.objects.filter(user_type__user_type_name__iexact='Partner').order_by('user_name')
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    @admin.display(description="Partner Login", ordering="user__user_name")
+    def get_partner_username(self, obj):
+        return obj.user.user_name if obj.user else "-"
+
+    @admin.display(description="PAN (Encrypted)")
+    def get_masked_pan(self, obj):
+        return mask_sensitive(obj.pan_number, 3, 2) if obj.pan_number else "-"
+
+    @admin.display(description="GSTIN (Encrypted)")
+    def get_masked_gst(self, obj):
+        return mask_sensitive(obj.gst_number, 4, 3) if obj.gst_number else "-"
+
+
+@admin.register(PartnerServiceRate)
+class PartnerServiceRateAdmin(admin.ModelAdmin):
+    list_display = ("id", "partner_profile", "service_group", "service", "fixed_rate", "is_active", "updated_at")
+    list_filter = ("is_active", "service_group", "partner_profile")
+    search_fields = ("partner_profile__company_name", "service__service_name", "service_group__service_group_name")
 
 

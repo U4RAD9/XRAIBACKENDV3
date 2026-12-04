@@ -4,7 +4,7 @@ from rest_framework.routers import DefaultRouter
 from django.conf import settings
 from django.conf.urls.static import static
 
-from users.views import (UserViewSet, DPDPConsentLogViewSet,
+from users.views import (UserViewSet, DPDPConsentLogViewSet, PartnerProfileViewSet, PartnerServiceRateViewSet,
                             send_otp, verify_otp, signup, authenticate_user, verify_session,
                             forget_mpin, get_visitor_mpin, employee_login,
                             update_password, tracking_api, send_login_otp, login_with_otp,
@@ -21,7 +21,8 @@ from patients.views import PatientViewSet
 from slots.views import SlotMasterViewSet, get_slots
 from bookings.views import (SlotBookingMasterViewSet, SlotBookingDetailsViewSet,
                               get_price, save_booking, update_booking, get_patient_bookings, get_last_booking,
-                              get_all_bookings, get_booking_details, upload_booking_file, create_order, verify_payment, get_dashboard_stats, get_technician_bookings, upload_prescription_file, upload_image_file, update_booking_status, update_payment_status)
+                              get_all_bookings, get_booking_details, upload_booking_file, create_order, verify_payment, get_dashboard_stats, get_technician_bookings, upload_prescription_file, upload_image_file, update_booking_status, update_payment_status,
+                              accounts_dashboard_summary, accounts_billable_cases, accounts_invoices_list, accounts_invoice_detail)
 
 router = DefaultRouter()
 
@@ -43,6 +44,8 @@ router.register(r'patients', PatientViewSet)
 router.register(r'slot-booking-master', SlotBookingMasterViewSet)
 router.register(r'slot-booking-details', SlotBookingDetailsViewSet)
 router.register(r'dpdp-consents', DPDPConsentLogViewSet, basename='dpdp-consents')
+router.register(r'partner-profiles', PartnerProfileViewSet, basename='partner-profiles')
+router.register(r'partner-service-rates', PartnerServiceRateViewSet, basename='partner-service-rates')
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -87,6 +90,15 @@ urlpatterns = [
     path('api/technician-onboarding/submit/', submit_technician_onboarding, name='submit_technician_onboarding_slash'),
     path('api/technician-onboarding/admin', admin_technician_onboardings, name='admin_technician_onboardings'),
     path('api/technician-onboarding/admin/', admin_technician_onboardings, name='admin_technician_onboardings_slash'),
+    # Accounts & Billing Dashboard APIs
+    path('api/accounts/summary', accounts_dashboard_summary, name='accounts_dashboard_summary'),
+    path('api/accounts/summary/', accounts_dashboard_summary, name='accounts_dashboard_summary_slash'),
+    path('api/accounts/billable-cases', accounts_billable_cases, name='accounts_billable_cases'),
+    path('api/accounts/billable-cases/', accounts_billable_cases, name='accounts_billable_cases_slash'),
+    path('api/accounts/invoices', accounts_invoices_list, name='accounts_invoices_list'),
+    path('api/accounts/invoices/', accounts_invoices_list, name='accounts_invoices_list_slash'),
+    path('api/accounts/invoices/<int:id>', accounts_invoice_detail, name='accounts_invoice_detail'),
+    path('api/accounts/invoices/<int:id>/', accounts_invoice_detail, name='accounts_invoice_detail_slash'),
 ]
 
 if settings.DEBUG:

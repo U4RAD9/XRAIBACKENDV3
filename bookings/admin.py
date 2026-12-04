@@ -4,7 +4,7 @@ from django.contrib import admin
 from django.utils.html import format_html
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
-from .models import SlotBookingMaster, SlotBookingDetails, SlotBookingFile
+from .models import SlotBookingMaster, SlotBookingDetails, SlotBookingFile, PartnerInvoice, PartnerInvoiceLineItem
 
 def get_list_display(model):
     return [field.name for field in model._meta.fields]
@@ -161,3 +161,23 @@ def delete_file_on_model_delete(sender, instance, **kwargs):
                 os.remove(file_path)
             except Exception:
                 pass
+
+
+class PartnerInvoiceLineItemInline(admin.TabularInline):
+    model = PartnerInvoiceLineItem
+    extra = 0
+    fields = ('description', 'service_group', 'cases_count', 'period_label', 'unit_rate', 'amount')
+
+
+@admin.register(PartnerInvoice)
+class PartnerInvoiceAdmin(admin.ModelAdmin):
+    inlines = [PartnerInvoiceLineItemInline]
+    list_display = (
+        'invoice_number', 'buyer_name', 'invoice_date',
+        'period_from', 'period_to', 'total_cases', 'total_amount',
+        'status', 'paid_amount', 'created_at'
+    )
+    list_filter = ('status', 'invoice_date', 'pricing_mode')
+    search_fields = ('invoice_number', 'buyer_name', 'partner_user__user_name', 'payment_reference')
+    readonly_fields = ('created_at', 'updated_at', 'amount_in_words')
+    ordering = ('-invoice_date', '-id')

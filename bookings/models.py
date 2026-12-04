@@ -1,5 +1,6 @@
 from django.db import models
-from users.models import User
+from django.utils import timezone
+from users.models import User, EncryptedCharField, PartnerProfile
 from patients.models import Patient
 from locations.models import Location
 from service_group.models import ServiceGroup
@@ -107,3 +108,186 @@ class SlotBookingFile(models.Model):
 
     def __str__(self):
         return f"{self.file_type}: {self.file_name} (ID: {self.id})"
+
+
+def _num_to_words_indian(n):
+    ones = [
+        '', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine',
+        'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen',
+        'Seventeen', 'Eighteen', 'Nineteen'
+    ]
+    tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety']
+
+    def two_digits(num):
+        if num < 20:
+            return ones[num]
+        return (tens[num // 10] + (' ' + ones[num % 10] if num % 10 else '')).strip()
+
+    def three_digits(num):
+        parts = []
+        if num // 100:
+            parts.append(ones[num // 100] + ' Hundred')
+        if num % 100:
+            parts.append(two_digits(num % 100))
+        return ' '.join(parts).strip()
+
+    if n == 0:
+        return 'Zero'
+
+    parts = []
+    crore = n // 10000000
+    n %= 10000000
+    lakh = n // 100000
+    n %= 100000
+    thousand = n // 1000
+    rem = n % 1000
+
+    if crore:
+        parts.append(_num_to_words_indian(crore) + ' Crore')
+    if lakh:
+        parts.append(two_digits(lakh) + ' Lakh')
+    if thousand:
+        parts.append(two_digits(thousand) + ' Thousand')
+    if rem:
+        parts.append(three_digits(rem))
+    return ' '.join(parts).strip()
+
+
+def amount_to_inr_words(amount):
+    """Formats numeric INR amount into Indian numbering words (e.g. 'INR Two Thousand Six Hundred Rupees Only')."""
+    try:
+        val = round(float(amount or 0), 2)
+    except (TypeError, ValueError):
+        return 'INR Zero Rupees Only'
+
+    rupees = int(val)
+    paise = int(round((val - rupees) * 100))
+    rupee_words = _num_to_words_indian(rupees)
+    if paise > 0:
+        paise_words = _num_to_words_indian(paise)
+        return f"INR {rupee_words} Rupees and {paise_words} Paise Only"
+    return f"INR {rupee_words} Rupees Only"
+
+
+def generate_u4rad_invoice_number(prefix=None, invoice_date=None):
+    """
+    Generates sequential financial-year invoice numbers matching 'U4RAD/X/001/26-27'.
+    """
+    dt = invoice_date or timezone.localdate()
+    fy_start = dt.year if dt.month >= 4 else dt.year - 1
+    fy_code = f"{str(fy_start)[-2:]}-{str(fy_start + 1)[-2:]}"
+    base_prefix = (prefix or 'U4RAD/X').strip().rstrip('/')
+    full_prefix = f"{base_prefix}/"
+    suffix = f"/{fy_code}"
+
+    existing = PartnerInvoice.objects.filter(
+        invoice_number__startswith=full_prefix,
+        invoice_number__endswith=suffix
+    ).values_list('invoice_number', flat=True)
+
+    max_seq = 0
+    for inv_no in existing:
+        try:
+            middle = inv_no[len(full_prefix):-len(suffix)]
+            seq = int(middle)
+            if seq > max_seq:
+                max_seq = seq
+        except (ValueError, IndexError):
+            pass
+
+    next_seq = max_seq + 1
+    candidate = f"{full_prefix}{next_seq:03d}{suffix}"
+    while PartnerInvoice.objects.filter(invoice_number=candidate).exists():
+        next_seq += 1
+        candidate = f"{full_prefix}{next_seq:03d}{suffix}"
+    return candidate
+
+
+class PartnerInvoice(models.Model):
+    STATUS_CHOICES = [
+        ('DRAFT', 'Draft'),
+        ('ISSUED', 'Issued / Unpaid'),
+        ('PARTIALLY_PAID', 'Partially Paid'),
+        ('PAID', 'Paid'),
+        ('CANCELLED', 'Cancelled'),
+    ]
+
+    id = models.AutoField(primary_key=True)
+    invoice_number = models.CharField(max_length=80, unique=True, db_index=True)
+    partner_profile = models.ForeignKey(PartnerProfile, on_delete=models.PROTECT, related_name='invoices')
+    partner_user = models.ForeignKey(User, on_delete=models.PROTECT, related_name='partner_invoices')
+
+    invoice_date = models.DateField(default=timezone.localdate)
+    period_from = models.DateField()
+    period_to = models.DateField()
+
+    # Buyer snapshot at time of invoice generation
+    buyer_name = models.CharField(max_length=255)
+    buyer_address = models.TextField(blank=True, default='')
+    buyer_state_name = models.CharField(max_length=100, blank=True, default='')
+    buyer_state_code = models.CharField(max_length=20, blank=True, default='')
+    buyer_pan = EncryptedCharField(blank=True, null=True)
+    buyer_gst = EncryptedCharField(blank=True, null=True)
+
+    # U4RAD Invoice Header Metadata
+    payment_terms = models.CharField(max_length=100, default='15 Days')
+    delivery_note = models.CharField(max_length=150, blank=True, default='')
+    supplier_ref = models.CharField(max_length=150, blank=True, default='')
+    other_references = models.CharField(max_length=150, blank=True, default='')
+    buyers_order_no = models.CharField(max_length=150, blank=True, default='')
+    buyers_order_date = models.DateField(null=True, blank=True)
+    despatch_doc_no = models.CharField(max_length=150, blank=True, default='')
+    delivery_note_date = models.DateField(null=True, blank=True)
+    despatched_through = models.CharField(max_length=150, blank=True, default='')
+    destination = models.CharField(max_length=150, blank=True, default='')
+    terms_of_delivery = models.TextField(blank=True, default='')
+
+    # Pricing & Tax Totals (computed server-side)
+    pricing_mode = models.CharField(max_length=30, default='booking_net_amount')
+    taxable_value = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    gst_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    tax_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    total_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    amount_in_words = models.CharField(max_length=500, blank=True, default='')
+    total_cases = models.IntegerField(default=0)
+
+    # Payment & Lifecycle Status
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='ISSUED', db_index=True)
+    paid_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    paid_date = models.DateField(null=True, blank=True)
+    payment_reference = models.CharField(max_length=150, blank=True, default='')
+    notes = models.TextField(blank=True, default='')
+
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_partner_invoices')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'partner_invoices'
+        ordering = ['-invoice_date', '-id']
+        indexes = [
+            models.Index(fields=['partner_profile', 'invoice_date']),
+            models.Index(fields=['status']),
+        ]
+
+    def __str__(self):
+        return f"{self.invoice_number} - {self.buyer_name} (₹{self.total_amount})"
+
+
+class PartnerInvoiceLineItem(models.Model):
+    id = models.AutoField(primary_key=True)
+    invoice = models.ForeignKey(PartnerInvoice, on_delete=models.CASCADE, related_name='items')
+    service_group = models.ForeignKey(ServiceGroup, on_delete=models.SET_NULL, null=True, blank=True)
+    description = models.CharField(max_length=255)
+    cases_count = models.IntegerField(default=0)
+    period_label = models.CharField(max_length=100, blank=True, default='')
+    unit_rate = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    amount = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    booking_ids = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        db_table = 'partner_invoice_items'
+        ordering = ['id']
+
+    def __str__(self):
+        return f"{self.description} ({self.cases_count} cases) - ₹{self.amount}"
