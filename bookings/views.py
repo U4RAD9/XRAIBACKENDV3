@@ -23,6 +23,7 @@ from .serializers import (
     SlotBookingMasterSerializer, SlotBookingDetailsSerializer,
     PartnerInvoiceSerializer
 )
+from patients.sync import sync_patient_records_for_user, sync_booking_instance
 
 ALLOWED_UPLOAD_EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png', '.webp', '.dcm'}
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024 # 25 MB
@@ -67,7 +68,16 @@ class SlotBookingMasterViewSet(viewsets.ModelViewSet):
         user_type = str(user_info.get('UserType', '')).strip().lower()
         logged_in_user_id = user_info.get('UserID')
 
-        if user_type in ['patient', 'partner']:
+        if user_type == 'patient':
+            if logged_in_user_id:
+                from django.db.models import Q
+                from users.models import User
+                pat_user = User.objects.select_related('user_type').filter(id=logged_in_user_id).first()
+                if pat_user:
+                    sync_patient_records_for_user(pat_user)
+                return queryset.filter(Q(user_id=logged_in_user_id) | Q(patient__user_id=logged_in_user_id))
+            return queryset.none()
+        elif user_type == 'partner':
             if logged_in_user_id:
                 return queryset.filter(user_id=logged_in_user_id)
             return queryset.none()
@@ -91,11 +101,13 @@ class SlotBookingMasterViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         self._require_admin_mutation()
-        serializer.save()
+        booking = serializer.save()
+        sync_booking_instance(booking)
 
     def perform_update(self, serializer):
         self._require_admin_mutation()
-        serializer.save()
+        booking = serializer.save()
+        sync_booking_instance(booking)
 
     def perform_destroy(self, instance):
         self._require_admin_mutation()
@@ -236,12 +248,17 @@ def save_booking(request):
         location = Location.objects.get(location_id=location_id) if location_id else None
         slot = SlotMaster.objects.get(slot_id=slot_id) if slot_id else None
 
+        raw_phone = strip_tags(str(data.get('phone_number') or '')).strip() if data.get('phone_number') is not None else None
+        raw_alt_phone = strip_tags(str(data.get('alternate_mobile_number') or '')).strip() if data.get('alternate_mobile_number') is not None else None
+
         booking = SlotBookingMaster.objects.create(
             user=user,
             patient=patient,
             location=location,
             slot=slot,
             address=address,
+            phone_number=raw_phone,
+            alternate_mobile_number=raw_alt_phone,
             gross_amount=gross_amount,
             net_amount=amount,
             status='Pending',
@@ -249,6 +266,7 @@ def save_booking(request):
             payment_method=payment_method,
             consent_given=consent_given
         )
+        sync_booking_instance(booking)
         
         if date:
             # Simple parse or assign date directly if model takes string, but better to set datetime
@@ -280,42 +298,74 @@ def get_patient_bookings(request):
     
     # SECURITY FIX: Cross-Patient Data Authorization
     user_info = getattr(request, 'user_info', {})
-    token_user_type = user_info.get('UserType', '').lower()
+    token_user_type = str(user_info.get('UserType', '')).strip().lower()
     token_user_id = user_info.get('UserID')
 
-    # If the user is not an Admin, strictly force them to only query their own ID
-    if token_user_type != 'admin':
+    if not token_user_id:
+        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    # If the user is not an Admin/SuperAdmin, strictly force them to only query their own ID
+    if token_user_type not in ('admin', 'superadmin'):
         if str(token_user_id) != str(user_id_param):
             return Response({"Success": False, "Message": "Unauthorized access to another patient's data blocked."}, status=status.HTTP_403_FORBIDDEN)
         user_id = token_user_id
     else:
         user_id = user_id_param
-    
+
     from django.db.models import Q
-    # Filter bookings where service_provider is NOT NULL and belongs to this user either as creator or patient
-    bookings = SlotBookingMaster.objects.filter(
-        Q(user_id=user_id) | Q(patient__user_id=user_id),
-        service_provider__isnull=False
-    ).order_by('-created_date')
+    from users.models import User
+
+    target_user = User.objects.select_related('user_type').filter(id=user_id).first()
+    if target_user:
+        sync_patient_records_for_user(target_user)
+
+    # Return all bookings for this patient (including newly created/pending ones prior to technician assignment)
+    bookings = (
+        SlotBookingMaster.objects
+        .select_related('patient', 'user', 'slot', 'location', 'service_provider')
+        .filter(Q(user_id=user_id) | Q(patient__user_id=user_id))
+        .order_by('-created_date')
+    )
     data = []
     for b in bookings:
-        details = SlotBookingDetails.objects.filter(slot_booking=b)
+        details = SlotBookingDetails.objects.select_related('service', 'service__service_group').filter(slot_booking=b)
         services = [d.service.service_name for d in details if d.service and d.service.service_name]
         services_str = ", ".join(services) if services else "N/A"
+        service_details = [
+            {
+                "group": d.service.service_group.service_group_name if d.service and d.service.service_group else "N/A",
+                "name": d.service.service_name if d.service else "N/A",
+                "price": str(d.price) if d.price is not None else "0",
+            }
+            for d in details
+        ]
         
         # Check if reports exist and get files
         report_files = SlotBookingFile.objects.filter(slot_booking_detail__in=details, file_type='Report')
         reports = [{"filename": r.file_name, "service": r.slot_booking_detail.service.service_name if r.slot_booking_detail.service else "Unknown"} for r in report_files]
         report_exists = len(reports) > 0
-        
+
+        phone_no = (
+            (b.patient.alternate_mobile_number if b.patient and b.patient.alternate_mobile_number else None)
+            or b.phone_number
+            or b.alternate_mobile_number
+            or (b.user.mobile_number if b.user and b.user.mobile_number else None)
+            or "N/A"
+        )
+
         data.append({
             "BookingID": b.slot_booking_id,
             "patientName": b.patient.patient_name if b.patient and b.patient.patient_name else (b.patient_name or "N/A"),
+            "phoneNumber": phone_no,
+            "age": b.patient.age if b.patient and b.patient.age is not None else (b.age if b.age is not None else "N/A"),
+            "gender": b.patient.gender if b.patient and b.patient.gender else (b.gender or "N/A"),
+            "visitType": "Home",
             "services": services_str,
+            "serviceDetails": service_details,
             "Date": localtime(b.slot_booking_datetime).strftime('%Y-%m-%d') if b.slot_booking_datetime else (localtime(b.created_date).strftime('%Y-%m-%d') if b.created_date else "N/A"),
             "slot": b.slot.slot_name if b.slot and b.slot.slot_name else "N/A",
             "location": b.location.location_name if b.location and b.location.location_name else "N/A",
-            "technician": b.service_provider.full_name if b.service_provider and b.service_provider.full_name else (b.service_provider.user_name if b.service_provider else "N/A"),
+            "technician": b.service_provider.full_name if b.service_provider and b.service_provider.full_name else (b.service_provider.user_name if b.service_provider else "Pending Assignment"),
             "Amount": str(b.net_amount) if b.net_amount else "0",
             "paymentStatus": b.payment_status or "N/A",
             "Status": b.status,
@@ -454,7 +504,13 @@ def get_all_bookings(request):
 
     # Role-based scoping: non-admins can only see their own records
 
-    if user_type in ['partner', 'patient']:
+    if user_type == 'patient':
+        if logged_in_user_id:
+            from django.db.models import Q
+            query = query.filter(Q(user_id=logged_in_user_id) | Q(patient__user_id=logged_in_user_id))
+        else:
+            query = query.none()
+    elif user_type == 'partner':
         if logged_in_user_id:
             query = query.filter(user_id=logged_in_user_id)
         else:
@@ -1088,6 +1144,7 @@ def update_booking(request):
                 booking.upload_or_click_photo = raw_img
             
         booking.save()
+        sync_booking_instance(booking)
 
         if services is not None:
             SlotBookingDetails.objects.filter(slot_booking=booking).delete()
@@ -1134,6 +1191,67 @@ def _get_billed_booking_map():
             except (TypeError, ValueError):
                 pass
     return billed
+
+
+def _compute_booking_rate_breakdown(b, svc_rate_map, grp_rate_map):
+    """Computes saved booking net total, Option-C partner rate total, service names, and modality allocations."""
+    from decimal import Decimal
+    b_net = Decimal(str(b.net_amount or 0))
+    details = list(SlotBookingDetails.objects.select_related('service', 'service__service_group', 'service_group').filter(slot_booking=b))
+
+    booking_partner_total = Decimal('0.00')
+    service_names = []
+    detail_allocations = []
+
+    if details:
+        sum_detail_prices = sum(Decimal(str(d.price or 0)) for d in details)
+        for idx, d in enumerate(details):
+            sg = (d.service.service_group if d.service and d.service.service_group else None) or d.service_group or b.service_group
+            sg_id = sg.service_group_id if sg else None
+            sg_name = sg.service_group_name if sg else 'General Cases'
+            svc_name = d.service.service_name if d.service else sg_name
+            service_names.append(svc_name)
+
+            if sum_detail_prices > 0:
+                alloc_net = (b_net * Decimal(str(d.price or 0)) / sum_detail_prices).quantize(Decimal('0.01'))
+            elif idx == 0:
+                alloc_net = b_net
+            else:
+                alloc_net = Decimal('0.00')
+
+            fixed = None
+            if d.service_id and d.service_id in svc_rate_map:
+                fixed = svc_rate_map[d.service_id]
+            elif sg_id and sg_id in grp_rate_map:
+                fixed = grp_rate_map[sg_id]
+
+            partner_amt = fixed if fixed is not None else alloc_net
+            booking_partner_total += partner_amt
+
+            detail_allocations.append({
+                'sg_id': sg_id,
+                'sg_name': sg_name,
+                'alloc_net': alloc_net,
+                'partner_amt': partner_amt,
+                'has_fixed_rate': fixed is not None,
+            })
+    else:
+        sg = b.service_group
+        sg_id = sg.service_group_id if sg else None
+        sg_name = sg.service_group_name if sg else 'General Cases'
+        service_names.append(sg_name)
+        fixed = grp_rate_map.get(sg_id) if sg_id else None
+        partner_amt = fixed if fixed is not None else b_net
+        booking_partner_total = partner_amt
+        detail_allocations.append({
+            'sg_id': sg_id,
+            'sg_name': sg_name,
+            'alloc_net': b_net,
+            'partner_amt': partner_amt,
+            'has_fixed_rate': fixed is not None,
+        })
+
+    return b_net, booking_partner_total, service_names, detail_allocations
 
 
 @api_view(['GET'])
@@ -1270,62 +1388,9 @@ def accounts_billable_cases(request):
         if already_billed and not include_billed:
             continue
 
-        b_net = Decimal(str(b.net_amount or 0))
-        details = list(SlotBookingDetails.objects.select_related('service', 'service__service_group', 'service_group').filter(slot_booking=b))
-
-        booking_partner_total = Decimal('0.00')
-        service_names = []
-        detail_allocations = []
-
-        if details:
-            sum_detail_prices = sum(Decimal(str(d.price or 0)) for d in details)
-            for idx, d in enumerate(details):
-                sg = (d.service.service_group if d.service and d.service.service_group else None) or d.service_group or b.service_group
-                sg_id = sg.service_group_id if sg else None
-                sg_name = sg.service_group_name if sg else 'General Cases'
-                svc_name = d.service.service_name if d.service else sg_name
-                service_names.append(svc_name)
-
-                # Booking net allocation across line details
-                if sum_detail_prices > 0:
-                    alloc_net = (b_net * Decimal(str(d.price or 0)) / sum_detail_prices).quantize(Decimal('0.01'))
-                elif idx == 0:
-                    alloc_net = b_net
-                else:
-                    alloc_net = Decimal('0.00')
-
-                # Option C: Check fixed PartnerServiceRate if set, else fallback to alloc_net
-                fixed = None
-                if d.service_id and d.service_id in svc_rate_map:
-                    fixed = svc_rate_map[d.service_id]
-                elif sg_id and sg_id in grp_rate_map:
-                    fixed = grp_rate_map[sg_id]
-
-                partner_amt = fixed if fixed is not None else alloc_net
-                booking_partner_total += partner_amt
-
-                detail_allocations.append({
-                    'sg_id': sg_id,
-                    'sg_name': sg_name,
-                    'alloc_net': alloc_net,
-                    'partner_amt': partner_amt,
-                    'has_fixed_rate': fixed is not None,
-                })
-        else:
-            sg = b.service_group
-            sg_id = sg.service_group_id if sg else None
-            sg_name = sg.service_group_name if sg else 'General Cases'
-            service_names.append(sg_name)
-            fixed = grp_rate_map.get(sg_id) if sg_id else None
-            partner_amt = fixed if fixed is not None else b_net
-            booking_partner_total = partner_amt
-            detail_allocations.append({
-                'sg_id': sg_id,
-                'sg_name': sg_name,
-                'alloc_net': b_net,
-                'partner_amt': partner_amt,
-                'has_fixed_rate': fixed is not None,
-            })
+        b_net, booking_partner_total, service_names, detail_allocations = _compute_booking_rate_breakdown(
+            b, svc_rate_map, grp_rate_map
+        )
 
         # Add to grouped modality buckets (only unbilled cases automatically populate invoice groups)
         if not already_billed:
@@ -1718,3 +1783,72 @@ def accounts_invoice_detail(request, id):
             }, status=status.HTTP_400_BAD_REQUEST)
         inv.delete()
         return Response({"Success": True, "Message": "Draft invoice deleted."}, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+def accounts_invoice_cases(request, id):
+    """Returns the itemized billed patient list (Date, Patient Name, Services, Partner Rate) for an invoice."""
+    _, auth_err = _require_accounts_access(request)
+    if auth_err:
+        return auth_err
+
+    from users.models import PartnerServiceRate
+
+    inv = PartnerInvoice.objects.prefetch_related('items').select_related('partner_profile', 'partner_user').filter(id=id).first()
+    if not inv:
+        return Response({"Success": False, "Message": "Invoice not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    booking_ids = []
+    seen_bids = set()
+    for item in inv.items.all():
+        for bid in (item.booking_ids or []):
+            try:
+                bid_int = int(bid)
+                if bid_int not in seen_bids:
+                    seen_bids.add(bid_int)
+                    booking_ids.append(bid_int)
+            except (TypeError, ValueError):
+                pass
+
+    if not booking_ids:
+        return Response({
+            "Success": True,
+            "invoice_number": inv.invoice_number,
+            "buyer_name": inv.buyer_name,
+            "pricing_mode": inv.pricing_mode,
+            "cases": []
+        }, status=status.HTTP_200_OK)
+
+    rates = PartnerServiceRate.objects.filter(partner_profile=inv.partner_profile, is_active=True)
+    svc_rate_map = {r.service_id: r.fixed_rate for r in rates if r.service_id}
+    grp_rate_map = {r.service_group_id: r.fixed_rate for r in rates if not r.service_id and r.service_group_id}
+
+    bookings_qs = SlotBookingMaster.objects.select_related('patient', 'service_group').filter(
+        slot_booking_id__in=booking_ids,
+        user_id=inv.partner_user_id
+    ).order_by('slot_booking_datetime', 'created_date', 'slot_booking_id')
+
+    cases = []
+    for b in bookings_qs:
+        b_net, booking_partner_total, service_names, _ = _compute_booking_rate_breakdown(
+            b, svc_rate_map, grp_rate_map
+        )
+        visit_dt = b.slot_booking_datetime or b.created_date
+        effective_rate = booking_partner_total if inv.pricing_mode == 'partner_fixed_rate' else b_net
+        cases.append({
+            'booking_id': b.slot_booking_id,
+            'date': localtime(visit_dt).strftime('%Y-%m-%d') if visit_dt else '',
+            'patient_name': b.patient.patient_name if b.patient and b.patient.patient_name else (b.patient_name or 'N/A'),
+            'services': ", ".join(service_names) if service_names else 'N/A',
+            'net_amount': float(b_net),
+            'partner_rate_amount': float(booking_partner_total),
+            'partner_rate': float(effective_rate),
+        })
+
+    return Response({
+        "Success": True,
+        "invoice_number": inv.invoice_number,
+        "buyer_name": inv.buyer_name,
+        "pricing_mode": inv.pricing_mode,
+        "cases": cases,
+    }, status=status.HTTP_200_OK)

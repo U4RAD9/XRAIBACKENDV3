@@ -3,6 +3,7 @@ from rest_framework.exceptions import PermissionDenied
 from webportal_core.pagination import StandardResultsSetPagination
 from .models import Patient
 from .serializers import PatientSerializer
+from .sync import sync_patient_records_for_user, sync_patient_instance
 from bookings.models import SlotBookingMaster
 
 class PatientViewSet(viewsets.ModelViewSet):
@@ -21,6 +22,11 @@ class PatientViewSet(viewsets.ModelViewSet):
         # Patients and Partners are strictly locked to their own patient records
         if user_type in ['patient', 'partner']:
             if logged_in_user_id:
+                if user_type == 'patient':
+                    from users.models import User
+                    pat_user = User.objects.select_related('user_type').filter(id=logged_in_user_id).first()
+                    if pat_user:
+                        sync_patient_records_for_user(pat_user)
                 return queryset.filter(user_id=logged_in_user_id)
             return queryset.none()
         
@@ -54,11 +60,12 @@ class PatientViewSet(viewsets.ModelViewSet):
         user_id_val = self.request.data.get('user_id')
         try:
             if user_id_val and str(user_id_val).lower() not in ['null', 'undefined', '']:
-                serializer.save(user_id=int(user_id_val))
+                patient = serializer.save(user_id=int(user_id_val))
             else:
-                serializer.save()
+                patient = serializer.save()
         except Exception:
-            serializer.save()
+            patient = serializer.save()
+        sync_patient_instance(patient)
 
     def perform_update(self, serializer):
         user_info = getattr(self.request, 'user_info', {})
@@ -72,6 +79,7 @@ class PatientViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("You do not have permission to modify this patient.")
 
         patient = serializer.save()
+        sync_patient_instance(patient)
         # Update associated bookings with new patient data
         SlotBookingMaster.objects.filter(patient=patient).update(
             patient_name=patient.patient_name,

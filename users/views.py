@@ -207,10 +207,12 @@ class UserViewSet(viewsets.ModelViewSet):
         partial = kwargs.pop('partial', False)
         data = self._prepare_data(request.data)
 
-        # Prevent non-superadmins from escalating user_type or modifying is_active (VAPT-04)
+        # Prevent non-admins from escalating user_type, modifying is_active, or spoofing identity phone/username (VAPT-04/IDOR)
         if u_type not in ['admin', 'superadmin']:
             data.pop('user_type', None)
             data.pop('is_active', None)
+            data.pop('mobile_number', None)
+            data.pop('user_name', None)
 
         serializer = self.get_serializer(instance, data=data, partial=partial)
         serializer.is_valid(raise_exception=True)
@@ -447,6 +449,14 @@ def signup(request):
             age=age
         )
 
+        # Sync any existing Operations-created Patient/Booking records for this mobile & ensure starter profile
+        try:
+            from patients.sync import sync_patient_records_for_user, ensure_patient_profile_for_user
+            sync_patient_records_for_user(user)
+            ensure_patient_profile_for_user(user)
+        except Exception as sync_err:
+            print(f"Error syncing patient records on signup: {sync_err}")
+
         # Record DPDP Consent Audit Trail
         consent_id = None
         try:
@@ -530,6 +540,12 @@ def authenticate_user(request):
             user.save(update_fields=['password', 'mpin'])
 
         if is_valid:
+            try:
+                from patients.sync import sync_patient_records_for_user
+                sync_patient_records_for_user(user)
+            except Exception as sync_err:
+                print(f"Error syncing patient records on login: {sync_err}")
+
             from django.core import signing
             token_payload = {
                 "UserID": user.id,
@@ -624,6 +640,12 @@ def employee_login(request):
             user.save(update_fields=['password', 'mpin'])
 
         if is_valid:
+            try:
+                from patients.sync import sync_patient_records_for_user
+                sync_patient_records_for_user(user)
+            except Exception as sync_err:
+                print(f"Error syncing patient records on login: {sync_err}")
+
             from django.core import signing
             token_payload = {
                 "UserID": user.id,
@@ -842,6 +864,12 @@ def login_with_otp(request):
         if user:
             if not user.is_active:
                 return Response({"Success": False, "message": "This account is inactive. Please contact administrator."}, status=status.HTTP_403_FORBIDDEN)
+
+            try:
+                from patients.sync import sync_patient_records_for_user
+                sync_patient_records_for_user(user)
+            except Exception as sync_err:
+                print(f"Error syncing patient records on OTP login: {sync_err}")
 
             from django.core import signing
             token_payload = {

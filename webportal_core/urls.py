@@ -22,7 +22,7 @@ from slots.views import SlotMasterViewSet, get_slots
 from bookings.views import (SlotBookingMasterViewSet, SlotBookingDetailsViewSet,
                               get_price, save_booking, update_booking, get_patient_bookings, get_last_booking,
                               get_all_bookings, get_booking_details, upload_booking_file, create_order, verify_payment, get_dashboard_stats, get_technician_bookings, upload_prescription_file, upload_image_file, update_booking_status, update_payment_status,
-                              accounts_dashboard_summary, accounts_billable_cases, accounts_invoices_list, accounts_invoice_detail)
+                              accounts_dashboard_summary, accounts_billable_cases, accounts_invoices_list, accounts_invoice_detail, accounts_invoice_cases)
 
 router = DefaultRouter()
 
@@ -99,6 +99,8 @@ urlpatterns = [
     path('api/accounts/invoices/', accounts_invoices_list, name='accounts_invoices_list_slash'),
     path('api/accounts/invoices/<int:id>', accounts_invoice_detail, name='accounts_invoice_detail'),
     path('api/accounts/invoices/<int:id>/', accounts_invoice_detail, name='accounts_invoice_detail_slash'),
+    path('api/accounts/invoices/<int:id>/cases', accounts_invoice_cases, name='accounts_invoice_cases'),
+    path('api/accounts/invoices/<int:id>/cases/', accounts_invoice_cases, name='accounts_invoice_cases_slash'),
 ]
 
 if settings.DEBUG:
