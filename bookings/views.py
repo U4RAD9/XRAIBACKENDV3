@@ -1320,13 +1320,137 @@ def accounts_dashboard_summary(request):
     }, status=status.HTTP_200_OK)
 
 
+def _parse_accounts_date_range(from_date_str, to_date_str):
+    """Parse optional YYYY-MM-DD bounds for billing queries; return (d1, d2, error_response)."""
+    from datetime import datetime
+    d1, d2 = None, None
+    try:
+        if from_date_str:
+            d1 = datetime.strptime(from_date_str.strip(), '%Y-%m-%d').date()
+        if to_date_str:
+            d2 = datetime.strptime(to_date_str.strip(), '%Y-%m-%d').date()
+    except ValueError:
+        return None, None, Response({"Success": False, "Message": "Dates must be in YYYY-MM-DD format."}, status=status.HTTP_400_BAD_REQUEST)
+    if d1 and d2 and d1 > d2:
+        return None, None, Response({"Success": False, "Message": "from_date cannot be after to_date."}, status=status.HTTP_400_BAD_REQUEST)
+    return d1, d2, None
+
+
+def _apply_booking_date_filter(qs, d1, d2):
+    """Scope SlotBookingMaster queryset to visit date (falling back to created_date)."""
+    from django.db.models import Q
+    if d1 and d2:
+        return qs.filter(
+            Q(slot_booking_datetime__date__gte=d1, slot_booking_datetime__date__lte=d2) |
+            Q(slot_booking_datetime__isnull=True, created_date__date__gte=d1, created_date__date__lte=d2)
+        )
+    if d1:
+        return qs.filter(
+            Q(slot_booking_datetime__date__gte=d1) |
+            Q(slot_booking_datetime__isnull=True, created_date__date__gte=d1)
+        )
+    if d2:
+        return qs.filter(
+            Q(slot_booking_datetime__date__lte=d2) |
+            Q(slot_booking_datetime__isnull=True, created_date__date__lte=d2)
+        )
+    return qs
+
+
+@api_view(['GET'])
+def accounts_billable_partners(request):
+    """
+    Return only active partners that have matching cases (> 0) for the selected period/location,
+    along with distinct locations having cases in that period.
+    """
+    _, auth_err = _require_accounts_access(request)
+    if auth_err:
+        return auth_err
+
+    from decimal import Decimal
+    from users.models import PartnerProfile
+    from users.serializers import PartnerProfileSerializer
+
+    from_date_str = request.query_params.get('from_date') or ''
+    to_date_str = request.query_params.get('to_date') or ''
+    location_id_raw = (request.query_params.get('location_id') or '').strip()
+    include_billed = str(request.query_params.get('include_billed', 'false')).lower() in ('true', '1')
+
+    d1, d2, err_resp = _parse_accounts_date_range(from_date_str, to_date_str)
+    if err_resp:
+        return err_resp
+
+    loc_id = None
+    if location_id_raw:
+        try:
+            loc_id = int(location_id_raw)
+        except ValueError:
+            return Response({"Success": False, "Message": "location_id must be a valid integer."}, status=status.HTTP_400_BAD_REQUEST)
+
+    active_profiles = list(
+        PartnerProfile.objects
+        .select_related('user')
+        .filter(is_active=True)
+        .order_by('company_name', 'user__full_name', 'user__user_name')
+    )
+    active_user_ids = [pp.user_id for pp in active_profiles]
+
+    bookings_qs = (
+        SlotBookingMaster.objects
+        .select_related('location')
+        .filter(user_id__in=active_user_ids)
+        .exclude(is_active=False)
+        .exclude(status__iexact='Cancelled')
+    )
+    bookings_qs = _apply_booking_date_filter(bookings_qs, d1, d2)
+
+    billed_ids = set(_get_billed_booking_map().keys())
+    period_locations = {}
+    partner_stats = {}
+
+    for b in bookings_qs:
+        if not include_billed and b.slot_booking_id in billed_ids:
+            continue
+        if b.location_id and b.location:
+            period_locations[b.location_id] = b.location.location_name
+        if loc_id is not None and b.location_id != loc_id:
+            continue
+
+        uid = b.user_id
+        if uid not in partner_stats:
+            partner_stats[uid] = {'count': 0, 'amount': Decimal('0.00')}
+        partner_stats[uid]['count'] += 1
+        partner_stats[uid]['amount'] += Decimal(str(b.net_amount or 0))
+
+    partners_out = []
+    for pp in active_profiles:
+        stats = partner_stats.get(pp.user_id)
+        if not stats or stats['count'] <= 0:
+            continue
+        serialized = PartnerProfileSerializer(pp).data
+        serialized['cases_count'] = stats['count']
+        serialized['estimated_amount'] = float(stats['amount'])
+        partners_out.append(serialized)
+
+    locations_out = [
+        {'location_id': lid, 'location_name': lname}
+        for lid, lname in sorted(period_locations.items(), key=lambda x: (x[1] or '').lower())
+    ]
+
+    return Response({
+        'Success': True,
+        'partners': partners_out,
+        'locations': locations_out,
+    }, status=status.HTTP_200_OK)
+
+
 @api_view(['GET'])
 def accounts_billable_cases(request):
     _, auth_err = _require_accounts_access(request)
     if auth_err:
         return auth_err
 
-    from decimal import Decimal, InvalidOperation
+    from decimal import Decimal
     from datetime import datetime
     from django.db.models import Q
     from users.models import PartnerProfile, PartnerServiceRate
@@ -1335,6 +1459,7 @@ def accounts_billable_cases(request):
     partner_id_raw = request.query_params.get('partner_id')
     from_date_str = request.query_params.get('from_date')
     to_date_str = request.query_params.get('to_date')
+    location_id_raw = (request.query_params.get('location_id') or '').strip()
     include_billed = str(request.query_params.get('include_billed', 'false')).lower() in ('true', '1')
 
     if not partner_id_raw:
@@ -1346,22 +1471,21 @@ def accounts_billable_cases(request):
     if not pp:
         return Response({"Success": False, "Message": "Partner billing profile not found."}, status=status.HTTP_404_NOT_FOUND)
 
+    d1, d2, err_resp = _parse_accounts_date_range(from_date_str, to_date_str)
+    if err_resp:
+        return err_resp
+
     qs = SlotBookingMaster.objects.select_related('patient', 'service_group', 'location').filter(
         user_id=pp.user_id
     ).exclude(is_active=False).exclude(status__iexact='Cancelled').order_by('slot_booking_datetime', 'created_date', 'slot_booking_id')
 
-    if from_date_str and to_date_str:
+    qs = _apply_booking_date_filter(qs, d1, d2)
+
+    if location_id_raw:
         try:
-            d1 = datetime.strptime(from_date_str, '%Y-%m-%d').date()
-            d2 = datetime.strptime(to_date_str, '%Y-%m-%d').date()
-            if d1 > d2:
-                return Response({"Success": False, "Message": "from_date cannot be after to_date."}, status=status.HTTP_400_BAD_REQUEST)
-            qs = qs.filter(
-                Q(slot_booking_datetime__date__gte=d1, slot_booking_datetime__date__lte=d2) |
-                Q(slot_booking_datetime__isnull=True, created_date__date__gte=d1, created_date__date__lte=d2)
-            )
+            qs = qs.filter(location_id=int(location_id_raw))
         except ValueError:
-            return Response({"Success": False, "Message": "Dates must be in YYYY-MM-DD format."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"Success": False, "Message": "location_id must be a valid integer."}, status=status.HTTP_400_BAD_REQUEST)
 
     # Load active contracted PartnerServiceRates (Option C)
     rates = PartnerServiceRate.objects.filter(partner_profile=pp, is_active=True)

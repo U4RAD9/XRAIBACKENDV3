@@ -22,7 +22,7 @@ from slots.views import SlotMasterViewSet, get_slots
 from bookings.views import (SlotBookingMasterViewSet, SlotBookingDetailsViewSet,
                               get_price, save_booking, update_booking, get_patient_bookings, get_last_booking,
                               get_all_bookings, get_booking_details, upload_booking_file, create_order, verify_payment, get_dashboard_stats, get_technician_bookings, upload_prescription_file, upload_image_file, update_booking_status, update_payment_status,
-                              accounts_dashboard_summary, accounts_billable_cases, accounts_invoices_list, accounts_invoice_detail, accounts_invoice_cases)
+                              accounts_dashboard_summary, accounts_billable_partners, accounts_billable_cases, accounts_invoices_list, accounts_invoice_detail, accounts_invoice_cases)
 
 router = DefaultRouter()
 
@@ -93,6 +93,8 @@ urlpatterns = [
     # Accounts & Billing Dashboard APIs
     path('api/accounts/summary', accounts_dashboard_summary, name='accounts_dashboard_summary'),
     path('api/accounts/summary/', accounts_dashboard_summary, name='accounts_dashboard_summary_slash'),
+    path('api/accounts/billable-partners', accounts_billable_partners, name='accounts_billable_partners'),
+    path('api/accounts/billable-partners/', accounts_billable_partners, name='accounts_billable_partners_slash'),
     path('api/accounts/billable-cases', accounts_billable_cases, name='accounts_billable_cases'),
     path('api/accounts/billable-cases/', accounts_billable_cases, name='accounts_billable_cases_slash'),
     path('api/accounts/invoices', accounts_invoices_list, name='accounts_invoices_list'),
