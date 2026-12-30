@@ -268,6 +268,10 @@ def create_order(request):
 
 @api_view(['POST'])
 def verify_payment(request):
+    """
+    Frontend UX verification only: validates the Razorpay checkout signature,
+    but NEVER marks the booking as Paid. Settlement happens strictly via razorpay_webhook.
+    """
     user_info = getattr(request, 'user_info', {})
     token_user_id = user_info.get('UserID')
     if not token_user_id:
@@ -278,9 +282,9 @@ def verify_payment(request):
     signature = (request.data.get('razorpay_signature') or '').strip()
     booking_id = request.data.get('booking_id')
 
-    if not order_id or not payment_id or not signature:
+    if not order_id:
         return Response(
-            {'Success': False, 'Message': 'razorpay_order_id, razorpay_payment_id, and razorpay_signature are required.'},
+            {'Success': False, 'Message': 'razorpay_order_id is required.'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -297,44 +301,58 @@ def verify_payment(request):
     if not _user_can_pay_booking(booking, user_info):
         return Response({'Success': False, 'Message': 'Access denied for this booking.'}, status=status.HTTP_403_FORBIDDEN)
 
-    client = get_razorpay_client()
-    if client is None:
-        return Response(
-            {'Success': False, 'Message': 'Razorpay keys are not configured on the server.'},
-            status=status.HTTP_503_SERVICE_UNAVAILABLE,
-        )
+    tx = PaymentTransaction.objects.filter(order_id=order_id).first()
+    if (
+        tx
+        and tx.status == 'CREATED'
+        and not payment_id
+        and tx.created_at < timezone.now() - datetime.timedelta(minutes=15)
+    ):
+        tx.status = 'EXPIRED'
+        tx.save(update_fields=['status', 'updated_at'])
+        return Response({'Success': False, 'Message': 'Order expired.', 'payment_status': booking.payment_status}, status=status.HTTP_400_BAD_REQUEST)
 
-    try:
-        client.utility.verify_payment_signature({
-            'razorpay_order_id': order_id,
-            'razorpay_payment_id': payment_id,
-            'razorpay_signature': signature,
-        })
-    except Exception as sig_err:
-        logger.warning('Invalid Razorpay payment signature for order %s: %s', order_id, sig_err)
-        return Response({'Success': False, 'Message': 'Invalid payment signature.'}, status=status.HTTP_400_BAD_REQUEST)
+    if payment_id and signature:
+        client = get_razorpay_client()
+        if client is None:
+            return Response(
+                {'Success': False, 'Message': 'Razorpay keys are not configured on the server.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
-    # Ensure booking has order_id set if verified right after order creation
-    if booking.order_id != order_id:
-        booking.order_id = order_id
-        booking.save(update_fields=['order_id'])
+        try:
+            client.utility.verify_payment_signature({
+                'razorpay_order_id': order_id,
+                'razorpay_payment_id': payment_id,
+                'razorpay_signature': signature,
+            })
+        except Exception as sig_err:
+            logger.warning('Invalid Razorpay payment signature for order %s: %s', order_id, sig_err)
+            return Response({'Success': False, 'Message': 'Invalid payment signature.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    updated_booking = _mark_booking_paid(
-        order_id=order_id,
-        payment_id=payment_id,
-        signature_id=signature,
-        source='CHECKOUT',
-        raw_payload=dict(request.data),
-    )
+        # Store UX signature metadata only; NEVER mark payment_status='Paid' from frontend
+        if tx and tx.verified_via == '':
+            tx.verified_via = 'CHECKOUT'
+            tx.signature_id = signature
+            tx.save(update_fields=['verified_via', 'signature_id', 'updated_at'])
 
+        booking.refresh_from_db()
+        return Response({
+            'Success': True,
+            'ux_verified': True,
+            'Message': 'Payment verified (UX only). Awaiting Razorpay webhook confirmation.',
+            'booking_id': booking.slot_booking_id,
+            'order_id': order_id,
+            'payment_status': booking.payment_status,
+        }, status=status.HTTP_200_OK)
+
+    booking.refresh_from_db()
     return Response({
-        'Success': True,
-        'status': 'success',
-        'Message': 'Payment verified and recorded successfully.',
-        'booking_id': updated_booking.slot_booking_id if updated_booking else booking.slot_booking_id,
+        'Success': str(booking.payment_status or '').strip().lower() == 'paid',
+        'ux_verified': False,
+        'booking_id': booking.slot_booking_id,
         'order_id': order_id,
-        'PaymentID': payment_id,
-        'payment_status': updated_booking.payment_status if updated_booking else 'Paid',
+        'payment_status': booking.payment_status,
     }, status=status.HTTP_200_OK)
 
 
@@ -460,6 +478,11 @@ def create_recharge(request):
 
 @api_view(['POST'])
 def verify_recharge(request):
+    """
+    Frontend UX verification only: validates the Razorpay checkout signature,
+    but NEVER marks the recharge SUCCESS or credits Wallet.balance.
+    Settlement happens strictly via razorpay_webhook.
+    """
     user_info = getattr(request, 'user_info', {})
     token_user_id = user_info.get('UserID')
     u_type = str(user_info.get('UserType', '')).strip().lower()
@@ -480,52 +503,53 @@ def verify_recharge(request):
     if str(recharge.user_id) != str(token_user_id) and u_type not in ADMIN_ROLES:
         return Response({'Success': False, 'Message': 'Access denied.'}, status=status.HTTP_403_FORBIDDEN)
 
-    if recharge.status == 'CREATED' and not payment_id and recharge.created_at < timezone.now() - datetime.timedelta(minutes=15):
+    if recharge.status == 'CREATED' and recharge.created_at < timezone.now() - datetime.timedelta(minutes=15):
         recharge.status = 'EXPIRED'
         recharge.save(update_fields=['status', 'updated_at'])
         PaymentTransaction.objects.filter(order_id=order_id).update(status='EXPIRED')
         return Response({'Success': False, 'Message': 'Order expired.', 'status': 'EXPIRED'}, status=status.HTTP_400_BAD_REQUEST)
 
-    if not payment_id or not signature:
-        wallet, _ = Wallet.objects.get_or_create(user_id=recharge.user_id)
+    if payment_id and signature:
+        client = get_razorpay_client()
+        if client is None:
+            return Response(
+                {'Success': False, 'Message': 'Razorpay keys are not configured on the server.'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        try:
+            client.utility.verify_payment_signature({
+                'razorpay_order_id': order_id,
+                'razorpay_payment_id': payment_id,
+                'razorpay_signature': signature,
+            })
+        except Exception as sig_err:
+            logger.warning('Invalid Razorpay recharge signature for order %s: %s', order_id, sig_err)
+            return Response({'Success': False, 'Message': 'Invalid payment signature.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Save UX check marker only; NEVER credit Wallet from frontend
+        tx = PaymentTransaction.objects.filter(order_id=order_id).first()
+        if tx and tx.verified_via == '':
+            tx.verified_via = 'CHECKOUT'
+            tx.signature_id = signature
+            tx.save(update_fields=['verified_via', 'signature_id', 'updated_at'])
+
+        wallet = Wallet.objects.filter(user_id=recharge.user_id).first()
         return Response({
-            'Success': recharge.status == 'SUCCESS',
-            'status': recharge.status,
+            'Success': True,
+            'ux_verified': True,
+            'Message': 'Payment verified (UX only). Wallet will be credited via Razorpay webhook.',
             'order_id': order_id,
-            'wallet_balance': float(wallet.balance),
+            'status': recharge.status,
+            'wallet_balance': float(wallet.balance) if wallet else 0.0,
         }, status=status.HTTP_200_OK)
 
-    client = get_razorpay_client()
-    if client is None:
-        return Response(
-            {'Success': False, 'Message': 'Razorpay keys are not configured on the server.'},
-            status=status.HTTP_503_SERVICE_UNAVAILABLE,
-        )
-
-    try:
-        client.utility.verify_payment_signature({
-            'razorpay_order_id': order_id,
-            'razorpay_payment_id': payment_id,
-            'razorpay_signature': signature,
-        })
-    except Exception as sig_err:
-        logger.warning('Invalid Razorpay recharge signature for order %s: %s', order_id, sig_err)
-        return Response({'Success': False, 'Message': 'Invalid payment signature.'}, status=status.HTTP_400_BAD_REQUEST)
-
-    recharge, wallet = _credit_wallet_for_recharge(
-        order_id=order_id,
-        payment_id=payment_id,
-        signature_id=signature,
-        source='CHECKOUT',
-        raw_payload=dict(request.data),
-    )
-
+    wallet = Wallet.objects.filter(user_id=recharge.user_id).first()
     return Response({
-        'Success': True,
-        'Message': 'Payment verified and wallet credited.',
+        'Success': recharge.status == 'SUCCESS',
+        'ux_verified': False,
+        'status': recharge.status,
         'order_id': order_id,
-        'payment_id': payment_id,
-        'status': recharge.status if recharge else 'SUCCESS',
         'wallet_balance': float(wallet.balance) if wallet else 0.0,
     }, status=status.HTTP_200_OK)
 
