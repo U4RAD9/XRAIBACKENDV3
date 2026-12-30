@@ -8,11 +8,11 @@ from decimal import Decimal, InvalidOperation
 import razorpay  # type: ignore
 from django.conf import settings
 from django.db import transaction
+from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import AllowAny
+from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
 from users.models import User
@@ -36,6 +36,56 @@ def get_razorpay_client():
     if not key_id or not key_secret:
         return None
     return razorpay.Client(auth=(key_id, key_secret))
+
+
+def _verify_captured_with_razorpay_api(client, payment_id, order_id, expected_amount_rupees):
+    """
+    Ask Razorpay's own server API directly whether payment_id is genuinely captured
+    for this order_id and expected amount. Never trusts frontend assertions alone.
+    """
+    try:
+        rzp_payment = client.payment.fetch(payment_id)
+        if not isinstance(rzp_payment, dict):
+            return False, None
+        expected_paise = int((Decimal(str(expected_amount_rupees or 0)) * 100).quantize(Decimal('1')))
+        is_match = (
+            str(rzp_payment.get('order_id') or '') == str(order_id)
+            and str(rzp_payment.get('status') or '').strip().lower() == 'captured'
+            and int(rzp_payment.get('amount') or 0) == expected_paise
+        )
+        return is_match, rzp_payment
+    except Exception as exc:
+        logger.warning('Razorpay payment.fetch failed for %s: %s', payment_id, exc)
+        return False, None
+
+
+def _sync_booking_from_razorpay_order(booking):
+    """Check Razorpay order payments directly on Razorpay server if booking is still Pending."""
+    if not booking or not booking.order_id or str(booking.payment_status or '').strip().lower() == 'paid':
+        return booking
+    client = get_razorpay_client()
+    if client is None:
+        return booking
+    try:
+        payments_resp = client.order.payments(booking.order_id)
+        items = (payments_resp or {}).get('items') if isinstance(payments_resp, dict) else []
+        expected_amount = Decimal(str(booking.net_amount if booking.net_amount is not None else (booking.gross_amount or 0)))
+        expected_paise = int((expected_amount * 100).quantize(Decimal('1')))
+        for item in (items or []):
+            if (
+                str(item.get('status') or '').strip().lower() == 'captured'
+                and str(item.get('order_id') or '') == str(booking.order_id)
+                and int(item.get('amount') or 0) == expected_paise
+            ):
+                return _mark_booking_paid(
+                    order_id=booking.order_id,
+                    payment_id=item.get('id'),
+                    source='RAZORPAY_API',
+                    raw_payload=item,
+                ) or booking
+    except Exception as exc:
+        logger.debug('Razorpay order.payments sync skipped for %s: %s', booking.order_id, exc)
+    return booking
 
 
 def _user_can_pay_booking(booking, user_info):
@@ -330,7 +380,33 @@ def verify_payment(request):
             logger.warning('Invalid Razorpay payment signature for order %s: %s', order_id, sig_err)
             return Response({'Success': False, 'Message': 'Invalid payment signature.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Store UX signature metadata only; NEVER mark payment_status='Paid' from frontend
+        # Confirm capture status directly from Razorpay's own server API (never trust frontend alone)
+        expected_amount = booking.net_amount if booking.net_amount is not None else (booking.gross_amount or 0)
+        is_captured, rzp_payment = _verify_captured_with_razorpay_api(
+            client, payment_id, order_id, expected_amount
+        )
+        if is_captured:
+            if booking.order_id != order_id:
+                booking.order_id = order_id
+                booking.save(update_fields=['order_id'])
+            updated_booking = _mark_booking_paid(
+                order_id=order_id,
+                payment_id=payment_id,
+                signature_id=signature,
+                source='CHECKOUT',
+                raw_payload=rzp_payment,
+            ) or booking
+            return Response({
+                'Success': True,
+                'verified': True,
+                'Message': 'Payment confirmed with Razorpay and booking marked Paid.',
+                'booking_id': updated_booking.slot_booking_id,
+                'order_id': order_id,
+                'PaymentID': payment_id,
+                'payment_status': updated_booking.payment_status,
+            }, status=status.HTTP_200_OK)
+
+        # Signature was valid, but Razorpay has not captured yet -> wait for webhook
         if tx and tx.verified_via == '':
             tx.verified_via = 'CHECKOUT'
             tx.signature_id = signature
@@ -340,7 +416,7 @@ def verify_payment(request):
         return Response({
             'Success': True,
             'ux_verified': True,
-            'Message': 'Payment verified (UX only). Awaiting Razorpay webhook confirmation.',
+            'Message': 'Payment signature verified. Awaiting Razorpay capture confirmation.',
             'booking_id': booking.slot_booking_id,
             'order_id': order_id,
             'payment_status': booking.payment_status,
@@ -369,6 +445,9 @@ def get_booking_payment_status(request, id):
 
     if not _user_can_pay_booking(booking, user_info):
         return Response({'Success': False, 'Message': 'Access denied.'}, status=status.HTTP_403_FORBIDDEN)
+
+    if str(booking.payment_status or '').strip().lower() != 'paid' and booking.order_id:
+        booking = _sync_booking_from_razorpay_order(booking)
 
     txs = PaymentTransaction.objects.filter(booking=booking).order_by('-created_at')
     return Response({
@@ -527,7 +606,29 @@ def verify_recharge(request):
             logger.warning('Invalid Razorpay recharge signature for order %s: %s', order_id, sig_err)
             return Response({'Success': False, 'Message': 'Invalid payment signature.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Save UX check marker only; NEVER credit Wallet from frontend
+        # Confirm capture status directly from Razorpay's own server API before crediting wallet
+        is_captured, rzp_payment = _verify_captured_with_razorpay_api(
+            client, payment_id, order_id, recharge.amount
+        )
+        if is_captured:
+            recharge, wallet = _credit_wallet_for_recharge(
+                order_id=order_id,
+                payment_id=payment_id,
+                signature_id=signature,
+                source='CHECKOUT',
+                raw_payload=rzp_payment,
+            )
+            return Response({
+                'Success': True,
+                'verified': True,
+                'Message': 'Payment confirmed with Razorpay and wallet credited.',
+                'order_id': order_id,
+                'payment_id': payment_id,
+                'status': recharge.status if recharge else 'SUCCESS',
+                'wallet_balance': float(wallet.balance) if wallet else 0.0,
+            }, status=status.HTTP_200_OK)
+
+        # Signature verified, but capture not confirmed yet -> wait for webhook
         tx = PaymentTransaction.objects.filter(order_id=order_id).first()
         if tx and tx.verified_via == '':
             tx.verified_via = 'CHECKOUT'
@@ -538,7 +639,7 @@ def verify_recharge(request):
         return Response({
             'Success': True,
             'ux_verified': True,
-            'Message': 'Payment verified (UX only). Wallet will be credited via Razorpay webhook.',
+            'Message': 'Payment signature verified. Wallet will be credited once Razorpay capture confirms.',
             'order_id': order_id,
             'status': recharge.status,
             'wallet_balance': float(wallet.balance) if wallet else 0.0,
@@ -681,17 +782,18 @@ def get_wallet_balance(request, user_id=None):
 # ------------------------------------------------------------------
 
 @csrf_exempt
-@api_view(['POST'])
-@permission_classes([AllowAny])
 def razorpay_webhook(request):
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Invalid request method'}, status=405)
+
     webhook_secret = (getattr(settings, 'RAZORPAY_WEBHOOK_SECRET', '') or '').strip()
     if not webhook_secret:
         logger.error('RAZORPAY_WEBHOOK_SECRET is not configured')
-        return Response({'error': 'Webhook secret not configured'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return JsonResponse({'error': 'Webhook secret not configured'}, status=503)
 
     received_signature = request.headers.get('X-Razorpay-Signature')
     if not received_signature:
-        return Response({'error': 'Missing X-Razorpay-Signature header'}, status=status.HTTP_400_BAD_REQUEST)
+        return JsonResponse({'error': 'Missing X-Razorpay-Signature header'}, status=400)
 
     body = request.body
     generated_signature = hmac.new(
@@ -702,19 +804,21 @@ def razorpay_webhook(request):
 
     if not hmac.compare_digest(generated_signature, str(received_signature)):
         logger.error('Invalid Razorpay webhook signature')
-        return Response({'error': 'Invalid signature'}, status=status.HTTP_400_BAD_REQUEST)
+        return JsonResponse({'error': 'Invalid signature'}, status=400)
 
     try:
         payload = json.loads(body.decode('utf-8'))
         event = payload.get('event')
-        payment_entity = ((payload.get('payload') or {}).get('payment') or {}).get('entity') or {}
-        order_id = payment_entity.get('order_id')
+        payload_data = payload.get('payload') or {}
+        payment_entity = (payload_data.get('payment') or {}).get('entity') or {}
+        order_entity = (payload_data.get('order') or {}).get('entity') or {}
+        order_id = payment_entity.get('order_id') or order_entity.get('id')
         payment_id = payment_entity.get('id')
 
         if not order_id:
-            return Response({'status': 'ignored', 'reason': 'No order_id in payload'}, status=status.HTTP_200_OK)
+            return JsonResponse({'status': 'ignored', 'reason': 'No order_id in payload'}, status=200)
 
-        if event == 'payment.captured':
+        if event in ('payment.captured', 'order.paid'):
             booking = _mark_booking_paid(
                 order_id=order_id,
                 payment_id=payment_id,
@@ -756,7 +860,7 @@ def razorpay_webhook(request):
                     tx.raw_payload = payload
                     tx.save()
 
-        return Response({'status': 'ok'}, status=status.HTTP_200_OK)
+        return JsonResponse({'status': 'ok'}, status=200)
     except Exception as exc:
         logger.exception('Razorpay webhook processing error')
-        return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return JsonResponse({'error': str(exc)}, status=400)

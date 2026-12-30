@@ -4,7 +4,17 @@ from django.contrib import admin
 from django.utils.html import format_html
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
-from .models import SlotBookingMaster, SlotBookingDetails, SlotBookingFile, PartnerInvoice, PartnerInvoiceLineItem
+from .models import (
+    SlotBookingMaster,
+    SlotBookingDetails,
+    SlotBookingFile,
+    PartnerInvoice,
+    PartnerInvoiceLineItem,
+    Wallet,
+    WalletRecharge,
+    WalletTransaction,
+    PaymentTransaction,
+)
 
 def get_list_display(model):
     return [field.name for field in model._meta.fields]
@@ -18,12 +28,17 @@ class SlotBookingMasterAdmin(admin.ModelAdmin):
         'get_services_booked',
         'location',
         'slot_booking_datetime',
+        'payment_method',
         'payment_status',
+        'order_id',
+        'payment_id',
         'status',
         'created_date',
     )
     search_fields = (
         'slot_booking_id',
+        'order_id',
+        'payment_id',
         'patient_name',
         'phone_number',
         'alternate_mobile_number',
@@ -181,3 +196,49 @@ class PartnerInvoiceAdmin(admin.ModelAdmin):
     search_fields = ('invoice_number', 'buyer_name', 'partner_user__user_name', 'payment_reference')
     readonly_fields = ('created_at', 'updated_at', 'amount_in_words')
     ordering = ('-invoice_date', '-id')
+
+
+@admin.register(PaymentTransaction)
+class PaymentTransactionAdmin(admin.ModelAdmin):
+    list_display = (
+        'id',
+        'purpose',
+        'order_id',
+        'payment_id',
+        'booking',
+        'user',
+        'amount',
+        'status',
+        'verified_via',
+        'created_at',
+    )
+    list_filter = ('purpose', 'status', 'verified_via', 'created_at')
+    search_fields = ('order_id', 'payment_id', 'booking__slot_booking_id', 'user__user_name', 'user__mobile_number')
+    readonly_fields = ('created_at', 'updated_at', 'raw_payload')
+    ordering = ('-created_at', '-id')
+
+
+@admin.register(Wallet)
+class WalletAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'balance', 'updated_at', 'created_at')
+    search_fields = ('user__user_name', 'user__full_name', 'user__mobile_number')
+    readonly_fields = ('created_at', 'updated_at')
+    ordering = ('-updated_at',)
+
+
+@admin.register(WalletRecharge)
+class WalletRechargeAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'amount', 'order_id', 'payment_id', 'status', 'created_at')
+    list_filter = ('status', 'created_at')
+    search_fields = ('order_id', 'payment_id', 'user__user_name', 'user__mobile_number')
+    readonly_fields = ('created_at', 'updated_at')
+    ordering = ('-created_at', '-id')
+
+
+@admin.register(WalletTransaction)
+class WalletTransactionAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'tx_type', 'amount', 'balance_after', 'reference_type', 'booking', 'created_at')
+    list_filter = ('tx_type', 'reference_type', 'created_at')
+    search_fields = ('user__user_name', 'user__mobile_number', 'booking__slot_booking_id', 'description')
+    readonly_fields = ('created_at',)
+    ordering = ('-created_at', '-id')

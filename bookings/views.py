@@ -151,18 +151,12 @@ class SlotBookingDetailsViewSet(viewsets.ModelViewSet):
         self._require_admin_mutation()
         instance.delete()
 
-@api_view(['GET'])
-@permission_classes([AllowAny])
-def get_price(request):
-    location_id = request.query_params.get('location_id')
-    service_id = request.query_params.get('service_id')
-    group_id = request.query_params.get('group_id')
-    visit_type_id = request.query_params.get('visit_type_id')
-
-    price = 1500 # Default fallback
-    if group_id == '1':
+def _resolve_service_price(service_id, location_id=None, group_id=None):
+    """Look up authoritative service price from PriceRateMaster / Location override."""
+    price = 1500
+    if str(group_id) == '1':
         price = 1000
-    elif group_id == '2':
+    elif str(group_id) == '2':
         price = 2500
 
     try:
@@ -172,12 +166,25 @@ def get_price(request):
             if master:
                 price = master.price
                 if location_id:
-                    loc_price = PriceRateMasterLocation.objects.filter(price_rate_master=master, location_id=location_id).first()
+                    loc_price = PriceRateMasterLocation.objects.filter(
+                        price_rate_master=master,
+                        location_id=location_id,
+                    ).first()
                     if loc_price:
                         price = loc_price.custom_price
     except Exception as e:
         print(f"Error fetching price: {e}")
 
+    return max(0, int(float(price or 0)))
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def get_price(request):
+    location_id = request.query_params.get('location_id')
+    service_id = request.query_params.get('service_id')
+    group_id = request.query_params.get('group_id')
+    price = _resolve_service_price(service_id, location_id=location_id, group_id=group_id)
     return Response({"Price": price}, status=status.HTTP_200_OK)
 
 @api_view(['POST'])
@@ -245,6 +252,24 @@ def save_booking(request):
         raw_phone = strip_tags(str(data.get('phone_number') or '')).strip() if data.get('phone_number') is not None else None
         raw_alt_phone = strip_tags(str(data.get('alternate_mobile_number') or '')).strip() if data.get('alternate_mobile_number') is not None else None
 
+        resolved_items = []
+        for svc_data in services:
+            service_id = svc_data.get('service_id')
+            service_obj = Service.objects.get(service_id=service_id) if service_id else None
+            if service_obj:
+                item_price = _resolve_service_price(
+                    service_obj.service_id,
+                    location_id=location_id,
+                    group_id=service_obj.service_group_id,
+                )
+                resolved_items.append((service_obj, item_price))
+
+        if resolved_items:
+            authoritative_gross = sum(p for _, p in resolved_items)
+            gross_amount = authoritative_gross
+            if amount is None or float(amount) > authoritative_gross:
+                amount = authoritative_gross
+
         booking = SlotBookingMaster.objects.create(
             user=user,
             patient=patient,
@@ -268,16 +293,12 @@ def save_booking(request):
             booking.slot_booking_datetime = date
             booking.save()
 
-        for svc_data in services:
-            service_id = svc_data.get('service_id')
-            price = max(0, int(float(svc_data.get('price') or 0)))
-            service_obj = Service.objects.get(service_id=service_id) if service_id else None
-            if service_obj:
-                SlotBookingDetails.objects.create(
-                    slot_booking=booking,
-                    service=service_obj,
-                    price=price
-                )
+        for service_obj, item_price in resolved_items:
+            SlotBookingDetails.objects.create(
+                slot_booking=booking,
+                service=service_obj,
+                price=item_price,
+            )
 
         return Response({"Success": True, "Message": "Booking saved successfully", "BookingID": booking.slot_booking_id}, status=status.HTTP_200_OK)
     except Exception as e:
@@ -1147,18 +1168,39 @@ def update_booking(request):
         payment_method = data.get('payment_method', booking.payment_method)
         services = data.get('services')
         
-        amount = data.get('amount')
-        if not amount and services:
-            amount = sum([max(0.0, float(s.get('price') or 0)) for s in services])
-        elif not amount:
-            amount = booking.gross_amount
+        resolved_items = None
+        if services is not None:
+            resolved_items = []
+            loc_id_for_price = data.get('location_id') or booking.location_id
+            for svc_data in services:
+                service_id = svc_data.get('service_id')
+                service_obj = Service.objects.get(service_id=service_id) if service_id else None
+                if service_obj:
+                    item_price = _resolve_service_price(
+                        service_obj.service_id,
+                        location_id=loc_id_for_price,
+                        group_id=service_obj.service_group_id,
+                    )
+                    resolved_items.append((service_obj, item_price))
 
-        if amount is not None and float(amount) < 0:
+        amount = data.get('amount')
+        if resolved_items is not None:
+            authoritative_gross = sum(p for _, p in resolved_items)
+            gross_amount = authoritative_gross
+            if amount is None or float(amount) > authoritative_gross or float(amount) == 0 and authoritative_gross > 0:
+                net_amount = authoritative_gross
+            else:
+                net_amount = float(amount)
+        else:
+            gross_amount = booking.gross_amount
+            net_amount = float(amount) if amount is not None else booking.net_amount
+
+        if net_amount is not None and float(net_amount) < 0:
             return Response({"Success": False, "Message": "Amount cannot be negative."}, status=status.HTTP_400_BAD_REQUEST)
 
         booking.payment_method = payment_method
-        booking.gross_amount = amount
-        booking.net_amount = amount
+        booking.gross_amount = gross_amount
+        booking.net_amount = net_amount
         
         # Additional fields from form
         if 'location_id' in data and data['location_id']:
@@ -1194,18 +1236,14 @@ def update_booking(request):
         booking.save()
         sync_booking_instance(booking)
 
-        if services is not None:
+        if resolved_items is not None:
             SlotBookingDetails.objects.filter(slot_booking=booking).delete()
-            for svc_data in services:
-                service_id = svc_data.get('service_id')
-                price = max(0, int(float(svc_data.get('price') or 0)))
-                service_obj = Service.objects.get(service_id=service_id) if service_id else None
-                if service_obj:
-                    SlotBookingDetails.objects.create(
-                        slot_booking=booking,
-                        service=service_obj,
-                        price=price
-                    )
+            for service_obj, item_price in resolved_items:
+                SlotBookingDetails.objects.create(
+                    slot_booking=booking,
+                    service=service_obj,
+                    price=item_price,
+                )
 
         return Response({"Success": True, "Message": "Booking updated successfully", "BookingID": booking.slot_booking_id}, status=status.HTTP_200_OK)
     except SlotBookingMaster.DoesNotExist:
