@@ -84,6 +84,38 @@ def _verify_captured_with_razorpay_api(client, payment_id, order_id, expected_am
         return False, None
 
 
+def _mark_booking_failed(order_id, payment_id=None, source='WEBHOOK', raw_payload=None):
+    """Idempotently mark a non-Paid SlotBookingMaster and its PaymentTransaction as Failed."""
+    with transaction.atomic():
+        booking = (
+            SlotBookingMaster.objects
+            .select_for_update()
+            .filter(order_id=order_id)
+            .first()
+        )
+        if booking and str(booking.payment_status or '').strip().lower() != 'paid':
+            booking.payment_status = 'Failed'
+            if payment_id:
+                booking.payment_id = payment_id
+            booking.save(update_fields=['payment_status', 'payment_id'])
+
+        tx = (
+            PaymentTransaction.objects
+            .select_for_update()
+            .filter(order_id=order_id)
+            .first()
+        )
+        if tx and tx.status != 'CAPTURED':
+            tx.status = 'FAILED'
+            if payment_id:
+                tx.payment_id = payment_id
+            tx.verified_via = _merge_verified_via(tx.verified_via, source)
+            if raw_payload is not None:
+                tx.raw_payload = raw_payload
+            tx.save()
+        return booking
+
+
 def _sync_booking_from_razorpay_order(booking):
     """Check Razorpay order payments directly on Razorpay server if booking is still Pending."""
     if not booking or not booking.order_id or str(booking.payment_status or '').strip().lower() == 'paid':
@@ -96,6 +128,7 @@ def _sync_booking_from_razorpay_order(booking):
         items = (payments_resp or {}).get('items') if isinstance(payments_resp, dict) else []
         expected_amount = Decimal(str(booking.net_amount if booking.net_amount is not None else (booking.gross_amount or 0)))
         expected_paise = int((expected_amount * 100).quantize(Decimal('1')))
+        failed_item = None
         for item in (items or []):
             item_order = str(item.get('order_id') or '')
             item_amount = int(item.get('amount') or 0)
@@ -117,6 +150,16 @@ def _sync_booking_from_razorpay_order(booking):
                     source='RAZORPAY_API',
                     raw_payload=item,
                 ) or booking
+            if item_status == 'failed':
+                failed_item = item
+
+        if failed_item is not None:
+            return _mark_booking_failed(
+                order_id=booking.order_id,
+                payment_id=failed_item.get('id'),
+                source='RAZORPAY_API',
+                raw_payload=failed_item,
+            ) or booking
     except Exception as exc:
         logger.debug('Razorpay order.payments sync skipped for %s: %s', booking.order_id, exc)
     return booking
@@ -900,14 +943,13 @@ def razorpay_webhook(request):
 
         elif event == 'payment.failed':
             reason = payment_entity.get('error_description') or payment_entity.get('error_reason') or 'Payment failed'
+            _mark_booking_failed(
+                order_id=order_id,
+                payment_id=payment_id,
+                source='WEBHOOK',
+                raw_payload=payload,
+            )
             with transaction.atomic():
-                booking = SlotBookingMaster.objects.select_for_update().filter(order_id=order_id).first()
-                if booking and str(booking.payment_status or '').strip().lower() != 'paid':
-                    booking.payment_status = 'Failed'
-                    if payment_id:
-                        booking.payment_id = payment_id
-                    booking.save(update_fields=['payment_status', 'payment_id'])
-
                 recharge = WalletRecharge.objects.select_for_update().filter(order_id=order_id).first()
                 if recharge and recharge.status != 'SUCCESS':
                     recharge.status = 'FAILED'
@@ -915,15 +957,6 @@ def razorpay_webhook(request):
                         recharge.payment_id = payment_id
                     recharge.failure_reason = str(reason)
                     recharge.save(update_fields=['status', 'payment_id', 'failure_reason', 'updated_at'])
-
-                tx = PaymentTransaction.objects.select_for_update().filter(order_id=order_id).first()
-                if tx and tx.status != 'CAPTURED':
-                    tx.status = 'FAILED'
-                    if payment_id:
-                        tx.payment_id = payment_id
-                    tx.verified_via = _merge_verified_via(tx.verified_via, 'WEBHOOK')
-                    tx.raw_payload = payload
-                    tx.save()
 
         return JsonResponse({'status': 'ok'}, status=200)
     except Exception as exc:
