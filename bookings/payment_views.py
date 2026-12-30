@@ -42,18 +42,43 @@ def _verify_captured_with_razorpay_api(client, payment_id, order_id, expected_am
     """
     Ask Razorpay's own server API directly whether payment_id is genuinely captured
     for this order_id and expected amount. Never trusts frontend assertions alone.
+    If Razorpay reports the payment as 'authorized' for the exact order and amount,
+    captures it server-side via Razorpay's API before confirming.
     """
     try:
         rzp_payment = client.payment.fetch(payment_id)
         if not isinstance(rzp_payment, dict):
             return False, None
         expected_paise = int((Decimal(str(expected_amount_rupees or 0)) * 100).quantize(Decimal('1')))
-        is_match = (
-            str(rzp_payment.get('order_id') or '') == str(order_id)
-            and str(rzp_payment.get('status') or '').strip().lower() == 'captured'
-            and int(rzp_payment.get('amount') or 0) == expected_paise
-        )
-        return is_match, rzp_payment
+        rzp_order = str(rzp_payment.get('order_id') or '')
+        rzp_amount = int(rzp_payment.get('amount') or 0)
+        rzp_status = str(rzp_payment.get('status') or '').strip().lower()
+
+        if rzp_order != str(order_id) or rzp_amount != expected_paise:
+            logger.warning(
+                'Razorpay payment mismatch for %s: got order=%s amount=%s status=%s, expected order=%s amount=%s',
+                payment_id, rzp_order, rzp_amount, rzp_status, order_id, expected_paise,
+            )
+            return False, rzp_payment
+
+        if rzp_status == 'authorized':
+            try:
+                captured = client.payment.capture(payment_id, expected_paise)
+                if isinstance(captured, dict):
+                    rzp_payment = captured
+                    rzp_status = str(captured.get('status') or '').strip().lower()
+            except Exception as cap_exc:
+                logger.warning('Razorpay auto-capture failed for %s: %s', payment_id, cap_exc)
+                # Re-fetch in case another request/webhook already captured it
+                try:
+                    refetched = client.payment.fetch(payment_id)
+                    if isinstance(refetched, dict):
+                        rzp_payment = refetched
+                        rzp_status = str(refetched.get('status') or '').strip().lower()
+                except Exception:
+                    pass
+
+        return (rzp_status == 'captured'), rzp_payment
     except Exception as exc:
         logger.warning('Razorpay payment.fetch failed for %s: %s', payment_id, exc)
         return False, None
@@ -72,11 +97,20 @@ def _sync_booking_from_razorpay_order(booking):
         expected_amount = Decimal(str(booking.net_amount if booking.net_amount is not None else (booking.gross_amount or 0)))
         expected_paise = int((expected_amount * 100).quantize(Decimal('1')))
         for item in (items or []):
-            if (
-                str(item.get('status') or '').strip().lower() == 'captured'
-                and str(item.get('order_id') or '') == str(booking.order_id)
-                and int(item.get('amount') or 0) == expected_paise
-            ):
+            item_order = str(item.get('order_id') or '')
+            item_amount = int(item.get('amount') or 0)
+            item_status = str(item.get('status') or '').strip().lower()
+            if item_order != str(booking.order_id) or item_amount != expected_paise:
+                continue
+            if item_status == 'authorized' and item.get('id'):
+                try:
+                    captured = client.payment.capture(item['id'], expected_paise)
+                    if isinstance(captured, dict):
+                        item = captured
+                        item_status = str(captured.get('status') or '').strip().lower()
+                except Exception:
+                    pass
+            if item_status == 'captured':
                 return _mark_booking_paid(
                     order_id=booking.order_id,
                     payment_id=item.get('id'),
@@ -86,6 +120,31 @@ def _sync_booking_from_razorpay_order(booking):
     except Exception as exc:
         logger.debug('Razorpay order.payments sync skipped for %s: %s', booking.order_id, exc)
     return booking
+
+
+def _record_checkout_signature_pending(order_id, payment_id, signature_id, booking=None, raw_payload=None):
+    """Persist cryptographically verified payment_id and signature_id even before capture settles."""
+    if booking is not None:
+        update_fields = []
+        if payment_id and booking.payment_id != payment_id:
+            booking.payment_id = payment_id
+            update_fields.append('payment_id')
+        if signature_id and booking.signature_id != signature_id:
+            booking.signature_id = signature_id
+            update_fields.append('signature_id')
+        if update_fields:
+            booking.save(update_fields=update_fields)
+
+    tx = PaymentTransaction.objects.filter(order_id=order_id).first()
+    if tx:
+        if payment_id:
+            tx.payment_id = payment_id
+        if signature_id:
+            tx.signature_id = signature_id
+        tx.verified_via = _merge_verified_via(tx.verified_via, 'CHECKOUT')
+        if raw_payload is not None:
+            tx.raw_payload = raw_payload
+        tx.save(update_fields=['payment_id', 'signature_id', 'verified_via', 'raw_payload', 'updated_at'])
 
 
 def _user_can_pay_booking(booking, user_info):
@@ -403,18 +462,23 @@ def verify_payment(request):
                 'booking_id': updated_booking.slot_booking_id,
                 'order_id': order_id,
                 'PaymentID': payment_id,
+                'payment_id': payment_id,
                 'payment_status': updated_booking.payment_status,
             }, status=status.HTTP_200_OK)
 
-        # Signature was valid, but Razorpay has not captured yet -> wait for webhook
-        if tx and tx.verified_via == '':
-            tx.verified_via = 'CHECKOUT'
-            tx.signature_id = signature
-            tx.save(update_fields=['verified_via', 'signature_id', 'updated_at'])
+        # Signature was valid; persist audit fields immediately while waiting for capture/webhook
+        _record_checkout_signature_pending(
+            order_id=order_id,
+            payment_id=payment_id,
+            signature_id=signature,
+            booking=booking,
+            raw_payload=rzp_payment,
+        )
 
         booking.refresh_from_db()
         return Response({
             'Success': True,
+            'verified': False,
             'ux_verified': True,
             'Message': 'Payment signature verified. Awaiting Razorpay capture confirmation.',
             'booking_id': booking.slot_booking_id,
@@ -628,12 +692,13 @@ def verify_recharge(request):
                 'wallet_balance': float(wallet.balance) if wallet else 0.0,
             }, status=status.HTTP_200_OK)
 
-        # Signature verified, but capture not confirmed yet -> wait for webhook
-        tx = PaymentTransaction.objects.filter(order_id=order_id).first()
-        if tx and tx.verified_via == '':
-            tx.verified_via = 'CHECKOUT'
-            tx.signature_id = signature
-            tx.save(update_fields=['verified_via', 'signature_id', 'updated_at'])
+        # Signature verified; save audit trail while waiting for capture/webhook
+        _record_checkout_signature_pending(
+            order_id=order_id,
+            payment_id=payment_id,
+            signature_id=signature,
+            raw_payload=rzp_payment,
+        )
 
         wallet = Wallet.objects.filter(user_id=recharge.user_id).first()
         return Response({
