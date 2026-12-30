@@ -7,12 +7,6 @@ import json
 import base64
 import os
 import datetime
-import razorpay # type: ignore
-from django.conf import settings
-from django.utils import timezone
-from django.utils.timezone import localtime
-from service_group.models import ServiceGroup
-
 import uuid
 from .models import (
     SlotBookingMaster, SlotBookingDetails, SlotBookingFile,
@@ -476,6 +470,82 @@ def get_last_booking(request):
         
 #     return Response({"Success": True, "result": data}, status=status.HTTP_200_OK)
 
+def _apply_booking_filters(request, query, include_status=True):
+    from django.db.models import Q
+
+    from_date = (request.query_params.get('from_date') or request.query_params.get('FromDate') or '').strip()
+    to_date = (request.query_params.get('to_date') or request.query_params.get('ToDate') or '').strip()
+    date = (request.query_params.get('date') or '').strip()
+    status_filter = (request.query_params.get('status') or '').strip()
+    technician_id = (request.query_params.get('technician_id') or '').strip()
+    user_type_filter = (request.query_params.get('user_type') or '').strip()
+    location_id = (request.query_params.get('location_id') or '').strip()
+    payment_status = (request.query_params.get('payment_status') or '').strip()
+    payment_method = (request.query_params.get('payment_method') or '').strip()
+    service_group_id = (request.query_params.get('service_group_id') or '').strip()
+    search = (request.query_params.get('search') or '').strip()
+
+    if from_date:
+        query = query.filter(slot_booking_datetime__date__gte=from_date)
+    if to_date:
+        query = query.filter(slot_booking_datetime__date__lte=to_date)
+    if not from_date and not to_date and date:
+        query = query.filter(slot_booking_datetime__date=date)
+
+    if include_status and status_filter and status_filter.lower() != 'all':
+        query = query.filter(status__iexact=status_filter)
+
+    if technician_id and technician_id.lower() != 'all':
+        tech_lower = technician_id.lower()
+        if tech_lower == 'unassigned':
+            query = query.filter(service_provider__isnull=True)
+        elif tech_lower == 'assigned':
+            query = query.filter(service_provider__isnull=False)
+        else:
+            try:
+                query = query.filter(service_provider_id=int(technician_id))
+            except ValueError:
+                pass
+
+    if user_type_filter and user_type_filter.lower() != 'all':
+        query = query.filter(user__user_type__user_type_name__iexact=user_type_filter)
+
+    if location_id and location_id.lower() != 'all':
+        try:
+            query = query.filter(location_id=int(location_id))
+        except ValueError:
+            pass
+
+    if payment_status and payment_status.lower() != 'all':
+        query = query.filter(payment_status__iexact=payment_status)
+
+    if payment_method and payment_method.lower() != 'all':
+        query = query.filter(payment_method__iexact=payment_method)
+
+    if service_group_id and service_group_id.lower() != 'all':
+        try:
+            sg_int = int(service_group_id)
+            query = query.filter(
+                Q(service_group_id=sg_int) |
+                Q(slotbookingdetails__service_group_id=sg_int) |
+                Q(slotbookingdetails__service__service_group_id=sg_int)
+            ).distinct()
+        except ValueError:
+            pass
+
+    if search:
+        query = query.filter(
+            Q(patient__patient_name__icontains=search) |
+            Q(patient__alternate_mobile_number__icontains=search) |
+            Q(user__mobile_number__icontains=search) |
+            Q(user__full_name__icontains=search) |
+            Q(slot_booking_id__icontains=search) |
+            Q(phone_number__icontains=search)
+        )
+
+    return query
+
+
 @api_view(['GET'])
 def get_all_bookings(request):
     user_info = getattr(request, 'user_info', {})
@@ -483,10 +553,6 @@ def get_all_bookings(request):
     logged_in_user_id = user_info.get('UserID')
     if not logged_in_user_id:
         return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
-
-    date = request.query_params.get('date')
-    status_filter = request.query_params.get('status')
-    search = request.query_params.get('search')
 
     query = (
         SlotBookingMaster.objects
@@ -497,6 +563,7 @@ def get_all_bookings(request):
             'slot',
             'service_provider',
             'service_group',
+            'location',
         )
         .all()
         .order_by('-created_date')
@@ -528,21 +595,7 @@ def get_all_bookings(request):
         else:
             query = query.none()
 
-    if date:
-        query = query.filter(slot_booking_datetime__date=date)
-
-    if status_filter and status_filter != 'All':
-        query = query.filter(status=status_filter)
-
-    if search:
-        from django.db.models import Q
-        query = query.filter(
-            Q(patient__patient_name__icontains=search) |
-            Q(patient__alternate_mobile_number__icontains=search) |
-            Q(user__mobile_number__icontains=search) |
-            Q(slot_booking_id__icontains=search) |
-            Q(phone_number__icontains=search)
-        )
+    query = _apply_booking_filters(request, query, include_status=True)
 
     from webportal_core.pagination import StandardResultsSetPagination
     paginator = StandardResultsSetPagination()
@@ -629,6 +682,8 @@ def get_all_bookings(request):
             "status": b.status,
             "amount": (float(b.net_amount) if b.net_amount else 0.0),
             "address": b.booking_address or b.address,
+            "locationId": b.location_id,
+            "locationName": b.location.location_name if b.location else "N/A",
             "grossAmount": float(b.gross_amount) if b.gross_amount else 0.0,
             "invoiceDiscount": float(b.invoice_discount) if b.invoice_discount else 0.0,
             "itemDiscount": float(b.item_discount) if b.item_discount else 0.0,
@@ -773,36 +828,17 @@ def upload_booking_file(request, id):
     except Exception as e:
         return Response({"Success": False, "Message": "Upload failed."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-@api_view(['POST'])
-def create_order(request):
-    user_info = getattr(request, 'user_info', {})
-    if not user_info.get('UserID'):
-        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
+from .payment_views import (
+    create_order,
+    verify_payment,
+    get_booking_payment_status,
+    create_recharge,
+    verify_recharge,
+    pay_booking_with_wallet,
+    get_wallet_balance,
+    razorpay_webhook,
+)
 
-    amount = request.data.get('amount')
-    currency = 'INR'
-    
-    try:
-        # Mocking razorpay response
-        order = {
-            "id": "order_mock12345",
-            "amount": int(amount) * 100 if amount else 0,
-            "currency": currency
-        }
-        return Response({"order_id": order['id'], "amount": order['amount']}, status=status.HTTP_200_OK)
-    except Exception as e:
-        return Response({"error": str(e)}, status=status.HTTP_400_OK)
-
-@api_view(['POST'])
-def verify_payment(request):
-    user_info = getattr(request, 'user_info', {})
-    if not user_info.get('UserID'):
-        return Response({"Success": False, "Message": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED)
-
-    razorpay_payment_id = request.data.get('razorpay_payment_id')
-    razorpay_order_id = request.data.get('razorpay_order_id')
-    razorpay_signature = request.data.get('razorpay_signature')
-    return Response({"status": "success", "PaymentID": razorpay_payment_id}, status=status.HTTP_200_OK)
 
 @api_view(['GET'])
 def get_dashboard_stats(request):
@@ -817,27 +853,25 @@ def get_dashboard_stats(request):
         if user_type not in ['admin', 'superadmin', 'technician admin', 'technician_admin', 'partner']:
             return Response({"Success": False, "Message": "Access denied to dashboard statistics."}, status=status.HTTP_403_FORBIDDEN)
 
-        from_date = request.query_params.get('FromDate')
-        to_date = request.query_params.get('ToDate')
-        
         query = SlotBookingMaster.objects.all()
 
         if user_type == 'partner':
             query = query.filter(user_id=logged_in_user_id)
-        
-        if from_date and to_date:
-            query = query.filter(slot_booking_datetime__date__gte=from_date, slot_booking_datetime__date__lte=to_date)
+
+        query = _apply_booking_filters(request, query, include_status=False)
             
         pending_bookings = query.filter(status='Pending').count()
         confirmed_bookings = query.filter(status='Booked').count()
         in_progress_bookings = query.filter(status='In Progress').count()
         completed_bookings = query.filter(status='Completed').count()
+        cancelled_bookings = query.filter(status__iexact='Cancelled').count()
         
         result = {
             "PendingBookings": pending_bookings,
             "ConfirmedBookings": confirmed_bookings,
             "BookingInProgress": in_progress_bookings,
             "BookingPerformed": completed_bookings,
+            "CancelledBookings": cancelled_bookings,
             "ReportFilesUploaded": 0,
             "ServiceFilesUploaded": 0
         }
@@ -959,18 +993,31 @@ def update_booking_status(request, id):
 @api_view(['POST', 'PATCH'])
 def update_payment_status(request, id):
     try:
+        booking = SlotBookingMaster.objects.get(slot_booking_id=id)
         user_info = getattr(request, 'user_info', {})
         token_user_type = str(user_info.get('UserType', '')).strip().lower()
-        
-        # Payment status modification is strictly restricted to Administrators (BOLA / IDOR protection)
-        if token_user_type not in ['admin', 'superadmin']:
-            return Response({'Success': False, 'Message': 'Unauthorized. Administrator access required to modify payment status.'}, status=status.HTTP_403_FORBIDDEN)
+        token_user_id = user_info.get('UserID')
 
-        booking = SlotBookingMaster.objects.get(slot_booking_id=id)
-        payment_status_val = request.data.get('payment_status', 'Paid')
+        if not token_user_id:
+            return Response({'Success': False, 'Message': 'Authentication required to update payment status.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        raw_payment_status = request.data.get('payment_status')
+        payment_status_val = str(raw_payment_status).strip() if raw_payment_status else 'Paid'
+
+        if token_user_type in ['admin', 'superadmin']:
+            pass
+        elif token_user_type == 'technician':
+            if booking.service_provider_id != int(token_user_id):
+                return Response({'Success': False, 'Message': 'Access denied. This booking is not assigned to you.'}, status=status.HTTP_403_FORBIDDEN)
+            if payment_status_val.lower() not in ['paid', 'collected', 'completed']:
+                return Response({'Success': False, 'Message': 'Technicians can only mark payment as Paid / Collected.'}, status=status.HTTP_403_FORBIDDEN)
+            payment_status_val = 'Paid'
+        else:
+            return Response({'Success': False, 'Message': 'Unauthorized. Administrator or assigned technician access required to modify payment status.'}, status=status.HTTP_403_FORBIDDEN)
+
         booking.payment_status = payment_status_val
-        booking.save()
-        return Response({'Success': True, 'Message': f'Payment status updated to {payment_status_val}'}, status=status.HTTP_200_OK)
+        booking.save(update_fields=['payment_status'])
+        return Response({'Success': True, 'Message': f'Payment status updated to {payment_status_val}', 'paymentStatus': payment_status_val}, status=status.HTTP_200_OK)
     except SlotBookingMaster.DoesNotExist:
         return Response({'Success': False, 'Message': 'Booking not found'}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
@@ -1041,6 +1088,7 @@ def get_technician_bookings(request):
             "technician": b.service_provider.full_name if b.service_provider and b.service_provider.full_name else (b.service_provider.user_name if b.service_provider else "N/A"),
             "remarks": "Assigned",
             "status": b.status or "Pending",
+            "amount": float(b.net_amount if b.net_amount is not None else (b.gross_amount or 0.0)),
             "files": files_count,
             "isActive": b.is_active if b.is_active is not None else True,
         })

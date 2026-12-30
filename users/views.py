@@ -33,12 +33,14 @@ def send_sms_background(url, headers, payload):
 from user_type.models import UserType
 from .serializers import (
     UserSerializer, UserLocationHistorySerializer, DPDPConsentLogSerializer,
-    TechnicianOnboardingSerializer, PartnerProfileSerializer, PartnerServiceRateSerializer
+    TechnicianOnboardingSerializer, PartnerProfileSerializer, PartnerServiceRateSerializer,
+    ContactInquirySerializer
 )
 from otp_master.models import OtpMaster
 from .models import (
     User, UserLocationHistory, DPDPConsentLog, generate_consent_id,
-    ConsultantExamResponse, TechnicianOnboarding, PartnerProfile, PartnerServiceRate
+    ConsultantExamResponse, TechnicianOnboarding, PartnerProfile, PartnerServiceRate,
+    ContactInquiry
 )
 
 from django.core.cache import cache
@@ -108,13 +110,19 @@ class UserViewSet(viewsets.ModelViewSet):
     search_fields = ['user_name', 'mobile_number', 'full_name', 'email']
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = super().get_queryset().select_related('user_type')
         user_info = getattr(self.request, 'user_info', {})
         u_type = (user_info.get('UserType') or '').strip().lower()
         logged_in_user_id = user_info.get('UserID')
+        user_type_param = (self.request.query_params.get('user_type') or '').strip()
+        tech_admin_tech_lookup = (
+            u_type in ['technician admin', 'technician_admin']
+            and self.request.method == 'GET'
+            and user_type_param.lower() == 'technician'
+        )
 
-        if u_type in ['admin', 'superadmin']:
-            pass # Admins have full user directory access
+        if u_type in ['admin', 'superadmin'] or tech_admin_tech_lookup:
+            pass # Admins have full user directory access; Technician Admin can read Technicians for filters
         elif u_type in ['consultant admin', 'consultant_admin', 'consultantadmin']:
             # Consultant Admin strictly sees Consultant and Consultant Admin user accounts
             qs = qs.filter(user_type__user_type_name__in=['Consultant', 'Consultant Admin'])
@@ -125,9 +133,32 @@ class UserViewSet(viewsets.ModelViewSet):
             else:
                 qs = qs.none()
 
-        user_type_param = self.request.query_params.get('user_type')
-        if user_type_param and u_type in ['admin', 'superadmin']:
-            qs = qs.filter(user_type__user_type_name__iexact=user_type_param)
+        can_filter_directory = u_type in [
+            'admin', 'superadmin', 'consultant admin', 'consultant_admin', 'consultantadmin'
+        ] or tech_admin_tech_lookup
+
+        if can_filter_directory:
+            if user_type_param and user_type_param.lower() != 'all':
+                qs = qs.filter(user_type__user_type_name__iexact=user_type_param)
+
+            is_active_param = (self.request.query_params.get('is_active') or '').strip().lower()
+            if is_active_param in ['true', '1', 'active']:
+                qs = qs.filter(is_active=True)
+            elif is_active_param in ['false', '0', 'inactive']:
+                qs = qs.filter(is_active=False)
+
+            gender_param = (self.request.query_params.get('gender') or '').strip()
+            if gender_param and gender_param.lower() != 'all':
+                qs = qs.filter(gender__iexact=gender_param)
+
+            from_date = (self.request.query_params.get('from_date') or '').strip()
+            if from_date:
+                qs = qs.filter(added_date__date__gte=from_date)
+
+            to_date = (self.request.query_params.get('to_date') or '').strip()
+            if to_date:
+                qs = qs.filter(added_date__date__lte=to_date)
+
         return qs
 
     def _prepare_data(self, data):
@@ -165,6 +196,8 @@ class UserViewSet(viewsets.ModelViewSet):
             data['full_name'] = strip_tags(str(data['username'])).strip()
         if 'mobile' in data:
             data['mobile_number'] = str(data['mobile']).strip()
+        if 'isActive' in data and 'is_active' not in data:
+            data['is_active'] = data.pop('isActive')
             
         return data
 
@@ -360,15 +393,19 @@ def signup(request):
         verification_token = request.data.get('verification_token')
         consent_record = request.data.get('consentRecord', {})
 
-        # 1. Validate Mobile Number
+        # 1. Validate Mobile Number (Required)
         if not mobile or not re.match(r'^\+?[0-9]{10,15}$', mobile):
             return Response({"Success": False, "Message": "A valid 10-digit mobile number is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # 2. Validate Password / MPIN
-        if not mpin or len(mpin) < 4:
-            return Response({"Success": False, "Message": "Password / MPIN is required and must be at least 4 characters."}, status=status.HTTP_400_BAD_REQUEST)
+        # 2. Validate Full Name (Required)
+        if not full_name:
+            return Response({"Success": False, "Message": "Full name is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # 3. Validate Age (VAPT-19: Enforce business-rule & reject invalid / negative ages)
+        # 3. Validate Password / MPIN (Optional: only validate length if provided)
+        if mpin and len(mpin) < 4:
+            return Response({"Success": False, "Message": "Password / MPIN must be at least 4 characters if provided."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 4. Validate Age (Optional; VAPT-19: reject invalid / negative ages when provided)
         age = None
         if raw_age is not None and str(raw_age).strip() != '':
             try:
@@ -434,8 +471,8 @@ def signup(request):
         if not user_type:
             user_type = UserType.objects.create(user_type_name="Patient")
 
-        # Hash password securely using PBKDF2 (VAPT-08)
-        hashed_password = make_password(mpin)
+        # Hash password securely using PBKDF2 when provided; otherwise set unusable password for OTP-only accounts (VAPT-08)
+        hashed_password = make_password(mpin) if mpin else make_password(None)
 
         user = User.objects.create(
             user_type=user_type,
@@ -530,6 +567,11 @@ def authenticate_user(request):
         # Check password with hash or fallback to legacy plaintext (and auto-migrate to hash)
         is_valid = False
         mpin_str = str(mpin).strip()
+        if user.password and user.password.startswith('!'):
+            return Response({
+                "Success": False,
+                "message": "No password is set for this account. Please use Login with OTP or Forgot Password to set one."
+            }, status=status.HTTP_200_OK)
         if user.password and (user.password.startswith('pbkdf2_') or user.password.startswith('argon2') or user.password.startswith('bcrypt')):
             is_valid = check_password(mpin_str, user.password)
         elif user.mpin == mpin_str or user.password == mpin_str:
@@ -2015,6 +2057,111 @@ class PartnerProfileViewSet(viewsets.ModelViewSet):
         self._require_billing_admin()
         instance.delete()
 
+
+def _require_operations_admin(request):
+    """Restrict Contact Us inbox management strictly to Operations Admin / SuperAdmin."""
+    user_info = getattr(request, 'user_info', {})
+    u_type = str(user_info.get('UserType', '')).strip().lower()
+    uid = user_info.get('UserID')
+    if not uid:
+        return None, Response({'Success': False, 'Message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+    if u_type not in ('admin', 'superadmin'):
+        return None, Response({'Success': False, 'Message': 'Access denied. Operations Administrator privileges required.'}, status=status.HTTP_403_FORBIDDEN)
+    return uid, None
+
+
+@api_view(['POST'])
+@throttle_classes([OTPRateThrottle])
+@permission_classes([AllowAny])
+def contact_us_submit(request):
+    """Public endpoint to persist Contact Us submissions safely with XSS sanitization."""
+    data = {
+        'name': request.data.get('name', ''),
+        'email': request.data.get('email', ''),
+        'phone': request.data.get('phone', ''),
+        'message': request.data.get('message', ''),
+    }
+    serializer = ContactInquirySerializer(data=data)
+    if not serializer.is_valid():
+        return Response({'Success': False, 'Message': 'Please check the highlighted fields.', 'Errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+    inquiry = serializer.save(status='NEW')
+    return Response({
+        'Success': True,
+        'Message': 'Your message was successfully sent!',
+        'id': inquiry.id,
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+def admin_contact_inquiries_list(request):
+    """List Contact Us inquiries for Operations Admin with search, status filter, and counts."""
+    _, err_resp = _require_operations_admin(request)
+    if err_resp:
+        return err_resp
+
+    qs = ContactInquiry.objects.select_related('handled_by').all().order_by('-created_at')
+    counts = {
+        'total': qs.count(),
+        'new': qs.filter(status='NEW').count(),
+        'in_progress': qs.filter(status='IN_PROGRESS').count(),
+        'resolved': qs.filter(status='RESOLVED').count(),
+    }
+
+    status_filter = (request.query_params.get('status') or '').strip().upper()
+    if status_filter and status_filter != 'ALL':
+        qs = qs.filter(status=status_filter)
+
+    search_q = (request.query_params.get('search') or '').strip()
+    if search_q:
+        qs = qs.filter(
+            Q(name__icontains=search_q)
+            | Q(email__icontains=search_q)
+            | Q(phone__icontains=search_q)
+            | Q(message__icontains=search_q)
+        )
+
+    paginator = StandardResultsSetPagination()
+    paginated = paginator.paginate_queryset(qs, request)
+    serializer = ContactInquirySerializer(paginated, many=True)
+    resp = paginator.get_paginated_response(serializer.data)
+    resp.data['counts'] = counts
+    return resp
+
+
+@api_view(['PATCH', 'DELETE'])
+def admin_contact_inquiry_detail(request, id):
+    """Update status/notes on a Contact Us inquiry or remove it from the Operations inbox."""
+    admin_uid, err_resp = _require_operations_admin(request)
+    if err_resp:
+        return err_resp
+
+    try:
+        inquiry = ContactInquiry.objects.get(id=id)
+    except ContactInquiry.DoesNotExist:
+        return Response({'Success': False, 'Message': 'Contact inquiry not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'DELETE':
+        inquiry.delete()
+        return Response({'Success': True, 'Message': 'Inquiry deleted.'}, status=status.HTTP_200_OK)
+
+    allowed_statuses = {'NEW', 'IN_PROGRESS', 'RESOLVED'}
+    patch_data = {}
+    if 'status' in request.data:
+        new_status = str(request.data.get('status') or '').strip().upper()
+        if new_status not in allowed_statuses:
+            return Response({'Success': False, 'Message': 'Invalid status. Expected NEW, IN_PROGRESS, or RESOLVED.'}, status=status.HTTP_400_BAD_REQUEST)
+        patch_data['status'] = new_status
+    if 'admin_notes' in request.data:
+        patch_data['admin_notes'] = request.data.get('admin_notes') or ''
+
+    serializer = ContactInquirySerializer(inquiry, data=patch_data, partial=True)
+    if not serializer.is_valid():
+        return Response({'Success': False, 'Message': 'Validation failed.', 'Errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+    updated = serializer.save(handled_by_id=admin_uid)
+    return Response({'Success': True, 'Message': 'Inquiry updated successfully.', 'inquiry': ContactInquirySerializer(updated).data}, status=status.HTTP_200_OK)
+
     @action(detail=False, methods=['get'], url_path='available-partners')
     def available_partners(self, request):
         """
@@ -2094,3 +2241,108 @@ class PartnerServiceRateViewSet(viewsets.ModelViewSet):
     def perform_destroy(self, instance):
         self._require_billing_admin()
         instance.delete()
+
+
+def _require_operations_admin(request):
+    """Restrict Contact Us inbox management strictly to Operations Admin / SuperAdmin."""
+    user_info = getattr(request, 'user_info', {})
+    u_type = str(user_info.get('UserType', '')).strip().lower()
+    uid = user_info.get('UserID')
+    if not uid:
+        return None, Response({'Success': False, 'Message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+    if u_type not in ('admin', 'superadmin'):
+        return None, Response({'Success': False, 'Message': 'Access denied. Operations Administrator privileges required.'}, status=status.HTTP_403_FORBIDDEN)
+    return uid, None
+
+
+@api_view(['POST'])
+@throttle_classes([OTPRateThrottle])
+@permission_classes([AllowAny])
+def contact_us_submit(request):
+    """Public endpoint to persist Contact Us submissions safely with XSS sanitization."""
+    data = {
+        'name': request.data.get('name', ''),
+        'email': request.data.get('email', ''),
+        'phone': request.data.get('phone', ''),
+        'message': request.data.get('message', ''),
+    }
+    serializer = ContactInquirySerializer(data=data)
+    if not serializer.is_valid():
+        return Response({'Success': False, 'Message': 'Please check the highlighted fields.', 'Errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+    inquiry = serializer.save(status='NEW')
+    return Response({
+        'Success': True,
+        'Message': 'Your message was successfully sent!',
+        'id': inquiry.id,
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+def admin_contact_inquiries_list(request):
+    """List Contact Us inquiries for Operations Admin with search, status filter, and counts."""
+    _, err_resp = _require_operations_admin(request)
+    if err_resp:
+        return err_resp
+
+    qs = ContactInquiry.objects.select_related('handled_by').all().order_by('-created_at')
+    counts = {
+        'total': qs.count(),
+        'new': qs.filter(status='NEW').count(),
+        'in_progress': qs.filter(status='IN_PROGRESS').count(),
+        'resolved': qs.filter(status='RESOLVED').count(),
+    }
+
+    status_filter = (request.query_params.get('status') or '').strip().upper()
+    if status_filter and status_filter != 'ALL':
+        qs = qs.filter(status=status_filter)
+
+    search_q = (request.query_params.get('search') or '').strip()
+    if search_q:
+        qs = qs.filter(
+            Q(name__icontains=search_q)
+            | Q(email__icontains=search_q)
+            | Q(phone__icontains=search_q)
+            | Q(message__icontains=search_q)
+        )
+
+    paginator = StandardResultsSetPagination()
+    paginated = paginator.paginate_queryset(qs, request)
+    serializer = ContactInquirySerializer(paginated, many=True)
+    resp = paginator.get_paginated_response(serializer.data)
+    resp.data['counts'] = counts
+    return resp
+
+
+@api_view(['PATCH', 'DELETE'])
+def admin_contact_inquiry_detail(request, id):
+    """Update status/notes on a Contact Us inquiry or remove it from the Operations inbox."""
+    admin_uid, err_resp = _require_operations_admin(request)
+    if err_resp:
+        return err_resp
+
+    try:
+        inquiry = ContactInquiry.objects.get(id=id)
+    except ContactInquiry.DoesNotExist:
+        return Response({'Success': False, 'Message': 'Contact inquiry not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'DELETE':
+        inquiry.delete()
+        return Response({'Success': True, 'Message': 'Inquiry deleted.'}, status=status.HTTP_200_OK)
+
+    allowed_statuses = {'NEW', 'IN_PROGRESS', 'RESOLVED'}
+    patch_data = {}
+    if 'status' in request.data:
+        new_status = str(request.data.get('status') or '').strip().upper()
+        if new_status not in allowed_statuses:
+            return Response({'Success': False, 'Message': 'Invalid status. Expected NEW, IN_PROGRESS, or RESOLVED.'}, status=status.HTTP_400_BAD_REQUEST)
+        patch_data['status'] = new_status
+    if 'admin_notes' in request.data:
+        patch_data['admin_notes'] = request.data.get('admin_notes') or ''
+
+    serializer = ContactInquirySerializer(inquiry, data=patch_data, partial=True)
+    if not serializer.is_valid():
+        return Response({'Success': False, 'Message': 'Validation failed.', 'Errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+    updated = serializer.save(handled_by_id=admin_uid)
+    return Response({'Success': True, 'Message': 'Inquiry updated successfully.', 'inquiry': ContactInquirySerializer(updated).data}, status=status.HTTP_200_OK)

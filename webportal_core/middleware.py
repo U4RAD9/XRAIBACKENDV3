@@ -15,8 +15,13 @@ class BlockBrowserAPIAccessMiddleware:
             if request.path.startswith('/api/otp-master'):
                 return HttpResponseForbidden("Direct OTP table access is forbidden.")
 
-            # 1. API URL Visible - Bypass public authentication endpoints
-            if request.path.startswith('/api/auth/') or request.path.startswith('/api/technician-onboarding/submit'):
+            # 1. API URL Visible - Bypass public authentication endpoints (and HMAC-verified Razorpay webhook)
+            if (
+                request.path.startswith('/api/auth/')
+                or request.path.startswith('/api/technician-onboarding/submit')
+                or request.path.startswith('/api/contact-us')
+                or request.path.startswith('/api/payment/webhook')
+            ):
                 return self.get_response(request)
 
             # 2. Authentication - Check for Bearer token
@@ -50,6 +55,7 @@ class BlockBrowserAPIAccessMiddleware:
                 allowed_paths = [
                     '/api/booking',
                     '/api/payment',
+                    '/api/wallet',
                     '/api/locations',
                     '/api/service-groups',
                     '/api/services',
@@ -139,6 +145,8 @@ class BlockBrowserAPIAccessMiddleware:
                 # Allowed paths for Technician
                 allowed_paths = [
                     '/api/booking',
+                    '/api/payment',
+                    '/api/wallet',
                     '/api/locations',
                     '/api/service-groups',
                     '/api/services',
@@ -186,6 +194,7 @@ class BlockBrowserAPIAccessMiddleware:
                 allowed_paths = [
                     '/api/booking',
                     '/api/payment',
+                    '/api/wallet',
                     '/api/locations',
                     '/api/service-groups',
                     '/api/services',

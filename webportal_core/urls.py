@@ -9,7 +9,8 @@ from users.views import (UserViewSet, DPDPConsentLogViewSet, PartnerProfileViewS
                             forget_mpin, get_visitor_mpin, employee_login,
                             update_password, tracking_api, send_login_otp, login_with_otp,
                             consultant_exam_api, consultant_exam_submit, consultant_submissions_list,
-                            consultant_submission_detail, consultant_submission_download, consultant_submissions_export_csv, submit_technician_onboarding, admin_technician_onboardings)
+                            consultant_submission_detail, consultant_submission_download, consultant_submissions_export_csv, submit_technician_onboarding, admin_technician_onboardings,
+                            contact_us_submit, admin_contact_inquiries_list, admin_contact_inquiry_detail)
 from user_type.views import UserTypeViewSet
 from otp_master.views import OtpMasterViewSet
 from locations.views import LocationViewSet
@@ -21,7 +22,10 @@ from patients.views import PatientViewSet
 from slots.views import SlotMasterViewSet, get_slots
 from bookings.views import (SlotBookingMasterViewSet, SlotBookingDetailsViewSet,
                               get_price, save_booking, update_booking, get_patient_bookings, get_last_booking,
-                              get_all_bookings, get_booking_details, upload_booking_file, create_order, verify_payment, get_dashboard_stats, get_technician_bookings, upload_prescription_file, upload_image_file, update_booking_status, update_payment_status,
+                              get_all_bookings, get_booking_details, upload_booking_file, create_order, verify_payment,
+                              get_booking_payment_status, create_recharge, verify_recharge, pay_booking_with_wallet,
+                              get_wallet_balance, razorpay_webhook,
+                              get_dashboard_stats, get_technician_bookings, upload_prescription_file, upload_image_file, update_booking_status, update_payment_status,
                               accounts_dashboard_summary, accounts_billable_partners, accounts_billable_cases, accounts_invoices_list, accounts_invoice_detail, accounts_invoice_cases)
 
 router = DefaultRouter()
@@ -79,7 +83,24 @@ urlpatterns = [
     path('api/booking/technician_bookings', get_technician_bookings, name='technician_bookings'),
     path('api/booking/dashboard_stats', get_dashboard_stats, name='dashboard_stats'),
     path('api/payment/create_order', create_order, name='create_order'),
+    path('api/payment/create_order/', create_order, name='create_order_slash'),
     path('api/payment/verify', verify_payment, name='verify_payment'),
+    path('api/payment/verify/', verify_payment, name='verify_payment_slash'),
+    path('api/payment/booking/<int:id>', get_booking_payment_status, name='get_booking_payment_status'),
+    path('api/payment/booking/<int:id>/', get_booking_payment_status, name='get_booking_payment_status_slash'),
+    path('api/payment/webhook', razorpay_webhook, name='razorpay_webhook'),
+    path('api/payment/webhook/', razorpay_webhook, name='razorpay_webhook_slash'),
+    # App Wallet & Recharge APIs
+    path('api/wallet/balance', get_wallet_balance, name='get_wallet_balance'),
+    path('api/wallet/balance/', get_wallet_balance, name='get_wallet_balance_slash'),
+    path('api/wallet/balance/<int:user_id>', get_wallet_balance, name='get_wallet_balance_user'),
+    path('api/wallet/balance/<int:user_id>/', get_wallet_balance, name='get_wallet_balance_user_slash'),
+    path('api/wallet/create_recharge', create_recharge, name='create_recharge'),
+    path('api/wallet/create_recharge/', create_recharge, name='create_recharge_slash'),
+    path('api/wallet/verify_recharge', verify_recharge, name='verify_recharge'),
+    path('api/wallet/verify_recharge/', verify_recharge, name='verify_recharge_slash'),
+    path('api/wallet/pay_booking', pay_booking_with_wallet, name='pay_booking_with_wallet'),
+    path('api/wallet/pay_booking/', pay_booking_with_wallet, name='pay_booking_with_wallet_slash'),
     path('api/consultant/exam/', consultant_exam_api, name='consultant_exam_api'),
     path('api/consultant/exam/submit/', consultant_exam_submit, name='consultant_exam_submit'),
     path('api/consultant/submissions/', consultant_submissions_list, name='consultant_submissions_list'),
@@ -103,6 +124,13 @@ urlpatterns = [
     path('api/accounts/invoices/<int:id>/', accounts_invoice_detail, name='accounts_invoice_detail_slash'),
     path('api/accounts/invoices/<int:id>/cases', accounts_invoice_cases, name='accounts_invoice_cases'),
     path('api/accounts/invoices/<int:id>/cases/', accounts_invoice_cases, name='accounts_invoice_cases_slash'),
+    # Contact Us Submissions & Admin Operations Inbox
+    path('api/contact-us', contact_us_submit, name='contact_us_submit'),
+    path('api/contact-us/', contact_us_submit, name='contact_us_submit_slash'),
+    path('api/admin/contact-inquiries', admin_contact_inquiries_list, name='admin_contact_inquiries_list'),
+    path('api/admin/contact-inquiries/', admin_contact_inquiries_list, name='admin_contact_inquiries_list_slash'),
+    path('api/admin/contact-inquiries/<int:id>', admin_contact_inquiry_detail, name='admin_contact_inquiry_detail'),
+    path('api/admin/contact-inquiries/<int:id>/', admin_contact_inquiry_detail, name='admin_contact_inquiry_detail_slash'),
 ]
 
 if settings.DEBUG:

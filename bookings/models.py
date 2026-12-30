@@ -291,3 +291,117 @@ class PartnerInvoiceLineItem(models.Model):
 
     def __str__(self):
         return f"{self.description} ({self.cases_count} cases) - ₹{self.amount}"
+
+
+class Wallet(models.Model):
+    id = models.AutoField(primary_key=True)
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='wallet')
+    balance = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'user_wallets'
+
+    def __str__(self):
+        return f"Wallet(user={self.user_id}, balance={self.balance})"
+
+
+class WalletRecharge(models.Model):
+    STATUS_CHOICES = [
+        ('CREATED', 'Created'),
+        ('SUCCESS', 'Success'),
+        ('FAILED', 'Failed'),
+        ('EXPIRED', 'Expired'),
+    ]
+
+    id = models.AutoField(primary_key=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='wallet_recharges')
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    currency = models.CharField(max_length=10, default='INR')
+    order_id = models.CharField(max_length=120, unique=True)
+    payment_id = models.CharField(max_length=120, null=True, blank=True, db_index=True)
+    signature_id = models.CharField(max_length=255, null=True, blank=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='CREATED', db_index=True)
+    failure_reason = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'wallet_recharges'
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['user', 'status']),
+        ]
+
+    def __str__(self):
+        return f"Recharge({self.order_id} - {self.user_id} - ₹{self.amount} [{self.status}])"
+
+
+class WalletTransaction(models.Model):
+    TX_TYPE_CHOICES = [
+        ('CREDIT', 'Credit'),
+        ('DEBIT', 'Debit'),
+    ]
+
+    id = models.AutoField(primary_key=True)
+    wallet = models.ForeignKey(Wallet, on_delete=models.CASCADE, related_name='transactions')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='wallet_transactions')
+    tx_type = models.CharField(max_length=10, choices=TX_TYPE_CHOICES, db_index=True)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    balance_after = models.DecimalField(max_digits=14, decimal_places=2)
+    reference_type = models.CharField(max_length=30, default='RECHARGE')
+    recharge = models.ForeignKey(WalletRecharge, on_delete=models.SET_NULL, null=True, blank=True, related_name='wallet_transactions')
+    booking = models.ForeignKey(SlotBookingMaster, on_delete=models.SET_NULL, null=True, blank=True, related_name='wallet_transactions')
+    description = models.CharField(max_length=255, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'wallet_transactions'
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['user', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f"{self.tx_type} ₹{self.amount} (user={self.user_id})"
+
+
+class PaymentTransaction(models.Model):
+    PURPOSE_CHOICES = [
+        ('BOOKING', 'Booking'),
+        ('RECHARGE', 'Recharge'),
+    ]
+    STATUS_CHOICES = [
+        ('CREATED', 'Created'),
+        ('CAPTURED', 'Captured'),
+        ('FAILED', 'Failed'),
+        ('EXPIRED', 'Expired'),
+    ]
+
+    id = models.AutoField(primary_key=True)
+    purpose = models.CharField(max_length=20, choices=PURPOSE_CHOICES, db_index=True)
+    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='payment_transactions')
+    booking = models.ForeignKey(SlotBookingMaster, on_delete=models.SET_NULL, null=True, blank=True, related_name='payment_transactions')
+    recharge = models.ForeignKey(WalletRecharge, on_delete=models.SET_NULL, null=True, blank=True, related_name='payment_transactions')
+    order_id = models.CharField(max_length=120, unique=True)
+    payment_id = models.CharField(max_length=120, null=True, blank=True, db_index=True)
+    signature_id = models.CharField(max_length=255, null=True, blank=True)
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    currency = models.CharField(max_length=10, default='INR')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='CREATED', db_index=True)
+    verified_via = models.CharField(max_length=20, blank=True, default='')
+    raw_payload = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'payment_transactions'
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['booking', 'status']),
+            models.Index(fields=['user', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f"PaymentTransaction({self.purpose} | {self.order_id} | {self.status})"

@@ -2,7 +2,7 @@ import re
 from django.utils.html import strip_tags
 from rest_framework import serializers
 from .crypto import mask_sensitive
-from .models import User, UserLocationHistory, DPDPConsentLog, TechnicianOnboarding, PartnerProfile, PartnerServiceRate
+from .models import User, UserLocationHistory, DPDPConsentLog, TechnicianOnboarding, PartnerProfile, PartnerServiceRate, ContactInquiry
 
 class UserSerializer(serializers.ModelSerializer):
     user_type_name = serializers.CharField(source='user_type.user_type_name', read_only=True)
@@ -114,3 +114,36 @@ class PartnerProfileSerializer(serializers.ModelSerializer):
             if field in attrs and attrs[field] is not None:
                 attrs[field] = strip_tags(str(attrs[field])).strip()
         return attrs
+
+
+class ContactInquirySerializer(serializers.ModelSerializer):
+    handled_by_name = serializers.CharField(source='handled_by.full_name', read_only=True)
+
+    class Meta:
+        model = ContactInquiry
+        fields = [
+            'id', 'name', 'email', 'phone', 'message',
+            'status', 'admin_notes', 'handled_by', 'handled_by_name',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'handled_by', 'handled_by_name', 'created_at', 'updated_at']
+
+    def validate_name(self, value):
+        val = strip_tags(str(value or '')).strip()
+        if not val:
+            raise serializers.ValidationError("Name is required.")
+        return val
+
+    def validate_phone(self, value):
+        return strip_tags(str(value or '')).strip()[:20]
+
+    def validate_message(self, value):
+        val = strip_tags(str(value or '')).strip()
+        if not val:
+            raise serializers.ValidationError("Message is required.")
+        if len(val) > 5000:
+            raise serializers.ValidationError("Message cannot exceed 5000 characters.")
+        return val
+
+    def validate_admin_notes(self, value):
+        return strip_tags(str(value or '')).strip()

@@ -573,3 +573,38 @@ def ensure_partner_profile_for_partner_user(sender, instance, **kwargs):
                 'is_active': instance.is_active,
             }
         )
+
+
+class ContactInquiry(models.Model):
+    """Stores public Contact Us form submissions for the Operations Admin inbox."""
+    STATUS_CHOICES = [
+        ('NEW', 'New'),
+        ('IN_PROGRESS', 'In Progress'),
+        ('RESOLVED', 'Resolved'),
+    ]
+
+    id = models.AutoField(primary_key=True)
+    name = models.CharField(max_length=150)
+    email = models.EmailField(max_length=254)
+    phone = models.CharField(max_length=20, blank=True, default='')
+    message = models.TextField()
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='NEW', db_index=True)
+    admin_notes = models.TextField(blank=True, default='')
+    handled_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='handled_contact_inquiries'
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'contact_inquiries'
+        verbose_name = 'Contact Us Inquiry'
+        verbose_name_plural = 'Contact Us Inquiries'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.name} ({self.email}) - {self.status}"
