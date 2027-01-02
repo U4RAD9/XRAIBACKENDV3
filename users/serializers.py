@@ -186,3 +186,37 @@ class ServiceProviderSerializer(serializers.ModelSerializer):
         if 'name' in attrs and not attrs['name']:
             raise serializers.ValidationError({'name': 'Name is required.'})
         return attrs
+
+
+def build_service_provider_card_dict(technician_user, request=None):
+    """
+    Build a consistent Service Provider card dictionary for an assigned Technician User.
+    Uses the linked active ServiceProvider card when present, falling back to basic User info.
+    """
+    if not technician_user:
+        return None
+    sp = None
+    try:
+        sp = technician_user.service_provider_profile
+    except Exception:
+        sp = ServiceProvider.objects.filter(user=technician_user).first()
+
+    if sp and sp.active:
+        return ServiceProviderSerializer(sp, context={'request': request}).data
+
+    return {
+        'id': None,
+        'user': technician_user.id,
+        'technician_username': technician_user.user_name,
+        'technician_mobile': technician_user.mobile_number or '',
+        'name': technician_user.full_name or technician_user.user_name,
+        'designation': 'Technician',
+        'age': str(technician_user.age) if technician_user.age is not None else '',
+        'gender': technician_user.gender or '',
+        'experience': '',
+        'contact': technician_user.mobile_number or '',
+        'image': '',
+        'image_url': '',
+        'about': '',
+        'active': True,
+    }

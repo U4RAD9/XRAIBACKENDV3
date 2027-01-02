@@ -35,7 +35,7 @@ from user_type.models import UserType
 from .serializers import (
     UserSerializer, UserLocationHistorySerializer, DPDPConsentLogSerializer,
     TechnicianOnboardingSerializer, PartnerProfileSerializer, PartnerServiceRateSerializer,
-    ContactInquirySerializer, ServiceProviderSerializer
+    ContactInquirySerializer, ServiceProviderSerializer, build_service_provider_card_dict
 )
 from otp_master.models import OtpMaster
 from .models import (
@@ -2414,17 +2414,71 @@ class ServiceProviderViewSet(viewsets.ModelViewSet):
     search_fields = ['name', 'designation', 'contact', 'user__full_name', 'user__mobile_number']
 
     def get_queryset(self):
-        _, err_resp = _require_operations_admin(self.request)
-        if err_resp:
+        user_info = getattr(self.request, 'user_info', {})
+        u_type = str(user_info.get('UserType', '')).strip().lower()
+        uid = user_info.get('UserID')
+        if not uid:
             return ServiceProvider.objects.none()
 
         qs = ServiceProvider.objects.select_related('user', 'user__user_type').all().order_by('-created_at', '-id')
-        active_param = (self.request.query_params.get('active') or '').strip().lower()
-        if active_param in ('true', '1', 'active'):
-            qs = qs.filter(active=True)
-        elif active_param in ('false', '0', 'inactive'):
-            qs = qs.filter(active=False)
-        return qs
+        if u_type in ('admin', 'superadmin', 'technician admin', 'technician_admin'):
+            active_param = (self.request.query_params.get('active') or '').strip().lower()
+            if active_param in ('true', '1', 'active'):
+                qs = qs.filter(active=True)
+            elif active_param in ('false', '0', 'inactive'):
+                qs = qs.filter(active=False)
+            return qs
+
+        if u_type == 'technician':
+            return qs.filter(user_id=uid, active=True)
+
+        if u_type in ('patient', 'partner'):
+            from bookings.models import SlotBookingMaster
+            assigned_tech_ids = SlotBookingMaster.objects.filter(
+                Q(user_id=uid) | Q(patient__user_id=uid),
+                service_provider_id__isnull=False,
+            ).values_list('service_provider_id', flat=True).distinct()
+            return qs.filter(user_id__in=assigned_tech_ids, active=True)
+
+        return ServiceProvider.objects.none()
+
+    @action(detail=False, methods=['get'], url_path=r'booking/(?P<booking_id>\d+)')
+    def by_booking(self, request, booking_id=None):
+        """Return the assigned technician's Service Provider card for a specific booking."""
+        user_info = getattr(request, 'user_info', {})
+        u_type = str(user_info.get('UserType', '')).strip().lower()
+        uid = user_info.get('UserID')
+        if not uid:
+            return Response({'Success': False, 'Message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        from bookings.models import SlotBookingMaster
+        booking = (
+            SlotBookingMaster.objects
+            .select_related('patient', 'user', 'service_provider', 'service_provider__service_provider_profile')
+            .filter(slot_booking_id=booking_id)
+            .first()
+        )
+        if not booking:
+            return Response({'Success': False, 'Message': 'Booking not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if u_type in ('admin', 'superadmin', 'technician admin', 'technician_admin'):
+            pass
+        elif u_type in ('patient', 'partner'):
+            if booking.user_id != uid and (not booking.patient or booking.patient.user_id != uid):
+                return Response({'Success': False, 'Message': 'Access denied for this booking.'}, status=status.HTTP_403_FORBIDDEN)
+        elif u_type == 'technician':
+            if booking.service_provider_id != uid:
+                return Response({'Success': False, 'Message': 'Access denied for unassigned booking.'}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            return Response({'Success': False, 'Message': 'Access denied.'}, status=status.HTTP_403_FORBIDDEN)
+
+        card = build_service_provider_card_dict(booking.service_provider, request=request)
+        return Response({
+            'Success': True,
+            'booking_id': booking.slot_booking_id,
+            'assigned': bool(booking.service_provider_id),
+            'service_provider': card,
+        }, status=status.HTTP_200_OK)
 
     def _prepare_provider_payload(self, request, include_image=True):
         data = request.data.copy()

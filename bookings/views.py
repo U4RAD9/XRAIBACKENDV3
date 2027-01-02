@@ -329,6 +329,7 @@ def get_patient_bookings(request):
 
     from django.db.models import Q
     from users.models import User
+    from users.serializers import build_service_provider_card_dict
 
     target_user = User.objects.select_related('user_type').filter(id=user_id).first()
     if target_user:
@@ -337,7 +338,7 @@ def get_patient_bookings(request):
     # Return all bookings for this patient (including newly created/pending ones prior to technician assignment)
     bookings = (
         SlotBookingMaster.objects
-        .select_related('patient', 'user', 'slot', 'location', 'service_provider')
+        .select_related('patient', 'user', 'slot', 'location', 'service_provider', 'service_provider__service_provider_profile')
         .filter(Q(user_id=user_id) | Q(patient__user_id=user_id))
         .order_by('-created_date')
     )
@@ -380,7 +381,9 @@ def get_patient_bookings(request):
             "Date": localtime(b.slot_booking_datetime).strftime('%Y-%m-%d') if b.slot_booking_datetime else (localtime(b.created_date).strftime('%Y-%m-%d') if b.created_date else "N/A"),
             "slot": b.slot.slot_name if b.slot and b.slot.slot_name else "N/A",
             "location": b.location.location_name if b.location and b.location.location_name else "N/A",
+            "technician_id": b.service_provider_id,
             "technician": b.service_provider.full_name if b.service_provider and b.service_provider.full_name else (b.service_provider.user_name if b.service_provider else "Pending Assignment"),
+            "service_provider_card": build_service_provider_card_dict(b.service_provider, request=request),
             "Amount": str(b.net_amount) if b.net_amount else "0",
             "paymentStatus": b.payment_status or "N/A",
             "Status": b.status,
@@ -716,7 +719,10 @@ def get_all_bookings(request):
 @api_view(['GET'])
 def get_booking_details(request, id):
     try:
-        b = SlotBookingMaster.objects.get(slot_booking_id=id)
+        from users.serializers import build_service_provider_card_dict
+        b = SlotBookingMaster.objects.select_related(
+            'service_provider', 'service_provider__service_provider_profile', 'location', 'slot', 'patient', 'user'
+        ).get(slot_booking_id=id)
 
         user_info = getattr(request, 'user_info', {})
         token_user_type = str(user_info.get('UserType', '')).strip().lower()
@@ -770,6 +776,7 @@ def get_booking_details(request, id):
             "visit_date": localtime(b.slot_booking_datetime).strftime('%Y-%m-%d') if b.slot_booking_datetime else (localtime(b.created_date).strftime('%Y-%m-%d') if b.created_date else "N/A"),
             "payment_mode": b.payment_method or "N/A",
             "technician_id": b.service_provider.id if b.service_provider else "",
+            "service_provider_card": build_service_provider_card_dict(b.service_provider, request=request),
             "created_on": localtime(b.created_date).strftime('%d-%m-%Y %H:%M:%S') if b.created_date else "N/A",
             "patient": {
                 "phoneNo": b.patient.alternate_mobile_number if b.patient and b.patient.alternate_mobile_number else (b.user.mobile_number if b.user and b.user.mobile_number else (b.phone_number or "N/A")),

@@ -62,6 +62,7 @@ class BlockBrowserAPIAccessMiddleware:
                     '/api/patients',
                     '/api/offer-master',
                     '/api/user-types',
+                    '/api/service-providers',
                     '/api/tracking',
                     '/api/dpdp-consents/my-consent'
                 ]
@@ -69,8 +70,8 @@ class BlockBrowserAPIAccessMiddleware:
                 is_allowed = False
                 for path in allowed_paths:
                     if request.path.startswith(path):
-                        # For master tables, patients can only read (GET)
-                        if path in ['/api/locations', '/api/service-groups', '/api/services', '/api/offer-master', '/api/user-types']:
+                        # For master tables and service provider cards, patients can only read (GET)
+                        if path in ['/api/locations', '/api/service-groups', '/api/services', '/api/offer-master', '/api/user-types', '/api/service-providers']:
                             if request.method == 'GET':
                                 is_allowed = True
                         else:
@@ -152,14 +153,15 @@ class BlockBrowserAPIAccessMiddleware:
                     '/api/services',
                     '/api/offer-master',
                     '/api/user-types',
+                    '/api/service-providers',
                     '/api/tracking'
                 ]
                 
                 is_allowed = False
                 for path in allowed_paths:
                     if request.path.startswith(path):
-                        # For master tables, technicians can only read (GET)
-                        if path in ['/api/locations', '/api/service-groups', '/api/services', '/api/offer-master', '/api/user-types']:
+                        # For master tables and service provider cards, technicians can only read (GET)
+                        if path in ['/api/locations', '/api/service-groups', '/api/services', '/api/offer-master', '/api/user-types', '/api/service-providers']:
                             if request.method == 'GET':
                                 is_allowed = True
                         else:
@@ -202,14 +204,15 @@ class BlockBrowserAPIAccessMiddleware:
                     '/api/user-types',
                     '/api/patients',
                     '/api/partner-profiles',
+                    '/api/service-providers',
                     '/api/tracking'
                 ]
                 
                 is_allowed = False
                 for path in allowed_paths:
                     if request.path.startswith(path):
-                        # For master tables and partner billing profile, partners can only read (GET)
-                        if path in ['/api/locations', '/api/service-groups', '/api/services', '/api/offer-master', '/api/user-types', '/api/partner-profiles']:
+                        # For master tables, partner billing profiles, and service provider cards, partners can only read (GET)
+                        if path in ['/api/locations', '/api/service-groups', '/api/services', '/api/offer-master', '/api/user-types', '/api/partner-profiles', '/api/service-providers']:
                             if request.method == 'GET':
                                 is_allowed = True
                         else:
