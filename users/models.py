@@ -608,3 +608,33 @@ class ContactInquiry(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.email}) - {self.status}"
+
+
+class ServiceProvider(models.Model):
+    """Dedicated Service Provider profile card linked 1-to-1 with a Technician User."""
+    id = models.AutoField(primary_key=True)
+    user = models.OneToOneField(
+        User,
+        on_delete=models.CASCADE,
+        related_name='service_provider_profile',
+    )
+    name = models.CharField(max_length=255)
+    designation = models.CharField(max_length=150, blank=True, default='')
+    age = models.CharField(max_length=50, blank=True, default='')
+    gender = models.CharField(max_length=20, blank=True, default='Male')
+    experience = models.CharField(max_length=100, blank=True, default='')
+    contact = models.CharField(max_length=30, blank=True, default='')
+    image = models.FileField(upload_to='service_providers/', null=True, blank=True)
+    about = models.TextField(blank=True, default='')
+    active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'service_providers'
+        verbose_name = 'Service Provider'
+        verbose_name_plural = 'Service Providers'
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f"{self.name} ({self.designation or 'Technician'})"

@@ -116,24 +116,22 @@ def _mark_booking_failed(order_id, payment_id=None, source='WEBHOOK', raw_payloa
         return booking
 
 
-def _sync_booking_from_razorpay_order(booking):
-    """Check Razorpay order payments directly on Razorpay server if booking is still Pending."""
-    if not booking or not booking.order_id or str(booking.payment_status or '').strip().lower() == 'paid':
-        return booking
-    client = get_razorpay_client()
-    if client is None:
-        return booking
+def _find_order_payment_outcome(client, order_id, expected_amount_rupees):
+    """
+    Inspect Razorpay payments for order_id and auto-capture any authorized payment.
+    Returns ('captured', payment_dict) | ('failed', payment_dict) | (None, None).
+    """
     try:
-        payments_resp = client.order.payments(booking.order_id)
+        payments_resp = client.order.payments(order_id)
         items = (payments_resp or {}).get('items') if isinstance(payments_resp, dict) else []
-        expected_amount = Decimal(str(booking.net_amount if booking.net_amount is not None else (booking.gross_amount or 0)))
+        expected_amount = Decimal(str(expected_amount_rupees or 0))
         expected_paise = int((expected_amount * 100).quantize(Decimal('1')))
         failed_item = None
         for item in (items or []):
             item_order = str(item.get('order_id') or '')
             item_amount = int(item.get('amount') or 0)
             item_status = str(item.get('status') or '').strip().lower()
-            if item_order != str(booking.order_id) or item_amount != expected_paise:
+            if item_order != str(order_id) or item_amount != expected_paise:
                 continue
             if item_status == 'authorized' and item.get('id'):
                 try:
@@ -144,25 +142,90 @@ def _sync_booking_from_razorpay_order(booking):
                 except Exception:
                     pass
             if item_status == 'captured':
-                return _mark_booking_paid(
-                    order_id=booking.order_id,
-                    payment_id=item.get('id'),
-                    source='RAZORPAY_API',
-                    raw_payload=item,
-                ) or booking
+                return 'captured', item
             if item_status == 'failed':
                 failed_item = item
-
         if failed_item is not None:
-            return _mark_booking_failed(
-                order_id=booking.order_id,
-                payment_id=failed_item.get('id'),
-                source='RAZORPAY_API',
-                raw_payload=failed_item,
-            ) or booking
+            return 'failed', failed_item
     except Exception as exc:
-        logger.debug('Razorpay order.payments sync skipped for %s: %s', booking.order_id, exc)
+        logger.debug('Razorpay order.payments sync skipped for %s: %s', order_id, exc)
+    return None, None
+
+
+def _sync_booking_from_razorpay_order(booking):
+    """Check Razorpay order payments directly on Razorpay server if booking is still Pending."""
+    if not booking or not booking.order_id or str(booking.payment_status or '').strip().lower() == 'paid':
+        return booking
+    client = get_razorpay_client()
+    if client is None:
+        return booking
+    expected_amount = booking.net_amount if booking.net_amount is not None else (booking.gross_amount or 0)
+    outcome, item = _find_order_payment_outcome(client, booking.order_id, expected_amount)
+    if outcome == 'captured':
+        return _mark_booking_paid(
+            order_id=booking.order_id,
+            payment_id=item.get('id'),
+            source='RAZORPAY_API',
+            raw_payload=item,
+        ) or booking
+    if outcome == 'failed':
+        return _mark_booking_failed(
+            order_id=booking.order_id,
+            payment_id=item.get('id'),
+            source='RAZORPAY_API',
+            raw_payload=item,
+        ) or booking
     return booking
+
+
+def _sync_pending_recharges_from_razorpay(target_user_id):
+    """Sync recent CREATED wallet recharges against Razorpay API for real-time balance updates."""
+    cutoff = timezone.now() - datetime.timedelta(minutes=30)
+    pending_recharges = list(
+        WalletRecharge.objects
+        .filter(user_id=target_user_id, status='CREATED', created_at__gte=cutoff)
+        .order_by('-created_at')[:3]
+    )
+    if not pending_recharges:
+        return
+    client = get_razorpay_client()
+    if client is None:
+        return
+    expire_cutoff = timezone.now() - datetime.timedelta(minutes=15)
+    for recharge in pending_recharges:
+        outcome, item = _find_order_payment_outcome(client, recharge.order_id, recharge.amount)
+        if outcome == 'captured':
+            _credit_wallet_for_recharge(
+                order_id=recharge.order_id,
+                payment_id=item.get('id'),
+                source='RAZORPAY_API',
+                raw_payload=item,
+            )
+        elif outcome == 'failed':
+            reason = item.get('error_description') or item.get('error_reason') or 'Payment failed'
+            with transaction.atomic():
+                r_locked = WalletRecharge.objects.select_for_update().filter(id=recharge.id).first()
+                if r_locked and r_locked.status == 'CREATED':
+                    r_locked.status = 'FAILED'
+                    if item.get('id'):
+                        r_locked.payment_id = item.get('id')
+                    r_locked.failure_reason = str(reason)
+                    r_locked.save(update_fields=['status', 'payment_id', 'failure_reason', 'updated_at'])
+                tx = PaymentTransaction.objects.select_for_update().filter(order_id=recharge.order_id).first()
+                if tx and tx.status != 'CAPTURED':
+                    tx.status = 'FAILED'
+                    if item.get('id'):
+                        tx.payment_id = item.get('id')
+                    tx.verified_via = _merge_verified_via(tx.verified_via, 'RAZORPAY_API')
+                    tx.raw_payload = item
+                    tx.save()
+        elif recharge.created_at < expire_cutoff:
+            with transaction.atomic():
+                r_locked = WalletRecharge.objects.select_for_update().filter(id=recharge.id).first()
+                if r_locked and r_locked.status == 'CREATED':
+                    r_locked.status = 'EXPIRED'
+                    r_locked.save(update_fields=['status', 'updated_at'])
+                PaymentTransaction.objects.filter(order_id=recharge.order_id, status='CREATED').update(status='EXPIRED')
 
 
 def _record_checkout_signature_pending(order_id, payment_id, signature_id, booking=None, raw_payload=None):
@@ -847,6 +910,8 @@ def get_wallet_balance(request, user_id=None):
     if str(target_user_id) != str(token_user_id) and u_type not in ADMIN_ROLES:
         return Response({'Success': False, 'Message': 'Access denied to another user wallet.'}, status=status.HTTP_403_FORBIDDEN)
 
+    _sync_pending_recharges_from_razorpay(target_user_id)
+
     wallet = Wallet.objects.filter(user_id=target_user_id).first()
     balance = float(wallet.balance) if wallet else 0.0
 
@@ -878,6 +943,7 @@ def get_wallet_balance(request, user_id=None):
                 'payment_id': r.payment_id,
                 'amount': float(r.amount),
                 'status': r.status,
+                'failure_reason': r.failure_reason,
                 'created_at': r.created_at.isoformat(),
             }
             for r in recharges

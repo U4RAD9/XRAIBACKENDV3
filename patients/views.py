@@ -80,6 +80,23 @@ class PatientViewSet(viewsets.ModelViewSet):
 
         patient = serializer.save()
         sync_patient_instance(patient)
+
+        # Backfill missing Patient-user profile fields (age/gender/email) after simplified signup
+        if patient.user_id and patient.user and patient.user.user_type and str(patient.user.user_type.user_type_name or '').strip().lower() == 'patient':
+            u = patient.user
+            u_update = []
+            if not u.age and patient.age:
+                u.age = patient.age
+                u_update.append('age')
+            if not u.gender and patient.gender:
+                u.gender = patient.gender
+                u_update.append('gender')
+            if not u.email and patient.email:
+                u.email = patient.email
+                u_update.append('email')
+            if u_update:
+                u.save(update_fields=u_update)
+
         # Update associated bookings with new patient data
         SlotBookingMaster.objects.filter(patient=patient).update(
             patient_name=patient.patient_name,

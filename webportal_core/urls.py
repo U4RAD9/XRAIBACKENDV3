@@ -5,9 +5,10 @@ from django.conf import settings
 from django.conf.urls.static import static
 
 from users.views import (UserViewSet, DPDPConsentLogViewSet, PartnerProfileViewSet, PartnerServiceRateViewSet,
+                            ServiceProviderViewSet,
                             send_otp, verify_otp, signup, authenticate_user, verify_session,
                             forget_mpin, get_visitor_mpin, employee_login,
-                            update_password, tracking_api, send_login_otp, login_with_otp,
+                            update_password, set_password, tracking_api, send_login_otp, login_with_otp,
                             consultant_exam_api, consultant_exam_submit, consultant_submissions_list,
                             consultant_submission_detail, consultant_submission_download, consultant_submissions_export_csv, submit_technician_onboarding, admin_technician_onboardings,
                             contact_us_submit, admin_contact_inquiries_list, admin_contact_inquiry_detail)
@@ -50,6 +51,7 @@ router.register(r'slot-booking-details', SlotBookingDetailsViewSet)
 router.register(r'dpdp-consents', DPDPConsentLogViewSet, basename='dpdp-consents')
 router.register(r'partner-profiles', PartnerProfileViewSet, basename='partner-profiles')
 router.register(r'partner-service-rates', PartnerServiceRateViewSet, basename='partner-service-rates')
+router.register(r'service-providers', ServiceProviderViewSet, basename='service-providers')
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -64,6 +66,7 @@ urlpatterns = [
     path('api/auth/employee_login', employee_login, name='employee_login'),
     path('api/auth/forget_mpin', forget_mpin, name='forget_mpin'),
     path('api/auth/update_password', update_password, name='update_password'),
+    path('api/auth/set_password', set_password, name='set_password'),
     path('api/auth/get_visitor_mpin', get_visitor_mpin, name='get_visitor_mpin'),
     path('api/tracking/', tracking_api, name='tracking_api'),
     path('api/booking/get_slots', get_slots, name='get_slots'),

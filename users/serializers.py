@@ -2,7 +2,7 @@ import re
 from django.utils.html import strip_tags
 from rest_framework import serializers
 from .crypto import mask_sensitive
-from .models import User, UserLocationHistory, DPDPConsentLog, TechnicianOnboarding, PartnerProfile, PartnerServiceRate, ContactInquiry
+from .models import User, UserLocationHistory, DPDPConsentLog, TechnicianOnboarding, PartnerProfile, PartnerServiceRate, ContactInquiry, ServiceProvider
 
 class UserSerializer(serializers.ModelSerializer):
     user_type_name = serializers.CharField(source='user_type.user_type_name', read_only=True)
@@ -147,3 +147,42 @@ class ContactInquirySerializer(serializers.ModelSerializer):
 
     def validate_admin_notes(self, value):
         return strip_tags(str(value or '')).strip()
+
+
+class ServiceProviderSerializer(serializers.ModelSerializer):
+    technician_username = serializers.CharField(source='user.user_name', read_only=True)
+    technician_mobile = serializers.CharField(source='user.mobile_number', read_only=True)
+    image_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ServiceProvider
+        fields = [
+            'id', 'user', 'technician_username', 'technician_mobile',
+            'name', 'designation', 'age', 'gender', 'experience',
+            'contact', 'image', 'image_url', 'about', 'active',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'technician_username', 'technician_mobile', 'image_url', 'created_at', 'updated_at']
+
+    def get_image_url(self, obj):
+        if not obj.image:
+            return ''
+        url = obj.image.url
+        request = self.context.get('request')
+        if request is not None:
+            return request.build_absolute_uri(url)
+        return url
+
+    def validate_user(self, value):
+        role = (value.user_type.user_type_name if value and value.user_type else '').strip().lower()
+        if role != 'technician':
+            raise serializers.ValidationError("Selected user must have the Technician role.")
+        return value
+
+    def validate(self, attrs):
+        for field in ('name', 'designation', 'age', 'gender', 'experience', 'contact', 'about'):
+            if field in attrs and attrs[field] is not None:
+                attrs[field] = strip_tags(str(attrs[field])).strip()
+        if 'name' in attrs and not attrs['name']:
+            raise serializers.ValidationError({'name': 'Name is required.'})
+        return attrs

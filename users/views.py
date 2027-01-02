@@ -1,4 +1,5 @@
 from rest_framework import viewsets, filters
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from webportal_core.pagination import StandardResultsSetPagination
 from rest_framework.response import Response
 from rest_framework import status
@@ -34,16 +35,41 @@ from user_type.models import UserType
 from .serializers import (
     UserSerializer, UserLocationHistorySerializer, DPDPConsentLogSerializer,
     TechnicianOnboardingSerializer, PartnerProfileSerializer, PartnerServiceRateSerializer,
-    ContactInquirySerializer
+    ContactInquirySerializer, ServiceProviderSerializer
 )
 from otp_master.models import OtpMaster
 from .models import (
     User, UserLocationHistory, DPDPConsentLog, generate_consent_id,
     ConsultantExamResponse, TechnicianOnboarding, PartnerProfile, PartnerServiceRate,
-    ContactInquiry
+    ContactInquiry, ServiceProvider
 )
 
 from django.core.cache import cache
+
+
+def _validate_and_rename_image_file(img_file, label='image'):
+    """Validate uploaded JPG/PNG/WEBP file <= 10MB and assign a safe UUID filename."""
+    import os
+    import uuid
+    if not img_file:
+        return None
+    if img_file.size > 10 * 1024 * 1024:
+        return f'{label} exceeds 10MB limit.'
+    allowed_img_exts = {'.jpg', '.jpeg', '.png', '.webp'}
+    ext = os.path.splitext(img_file.name or '')[1].lower()
+    if not ext and hasattr(img_file, 'content_type'):
+        ct = str(getattr(img_file, 'content_type', '')).lower()
+        if 'jpeg' in ct or 'jpg' in ct:
+            ext = '.jpg'
+        elif 'png' in ct:
+            ext = '.png'
+        elif 'webp' in ct:
+            ext = '.webp'
+    if ext not in allowed_img_exts:
+        return f'Invalid image format for {label}. Allowed: JPG, PNG, WEBP.'
+    img_file.name = f"{uuid.uuid4().hex}{ext}"
+    return None
+
 
 def _is_otp_locked(mobile):
     if not mobile:
@@ -487,10 +513,11 @@ def signup(request):
         )
 
         # Sync any existing Operations-created Patient/Booking records for this mobile & ensure starter profile
+        starter_patient = None
         try:
             from patients.sync import sync_patient_records_for_user, ensure_patient_profile_for_user
             sync_patient_records_for_user(user)
-            ensure_patient_profile_for_user(user)
+            starter_patient = ensure_patient_profile_for_user(user)
         except Exception as sync_err:
             print(f"Error syncing patient records on signup: {sync_err}")
 
@@ -535,10 +562,13 @@ def signup(request):
         except Exception as consent_err:
             print(f"Error saving DPDP consent log: {consent_err}")
 
+        auth_data = _build_auth_payload(user)
         return Response({
-            "Success": True, 
+            "Success": True,
             "Message": "User registered successfully",
-            "ConsentID": consent_id
+            "ConsentID": consent_id,
+            "StarterPatientID": starter_patient.patient_id if starter_patient else None,
+            **auth_data,
         }, status=status.HTTP_201_CREATED)
     except Exception as e:
         return Response({"Success": False, "Message": str(e)}, status=status.HTTP_400_BAD_REQUEST)
@@ -588,24 +618,11 @@ def authenticate_user(request):
             except Exception as sync_err:
                 print(f"Error syncing patient records on login: {sync_err}")
 
-            from django.core import signing
-            token_payload = {
-                "UserID": user.id,
-                "UserType": user.user_type.user_type_name
-            }
-            auth_token = signing.dumps(token_payload)
-
+            auth_data = _build_auth_payload(user)
             return Response({
-                "Success": True, 
+                "Success": True,
                 "message": "User has been logged in successfully.",
-                "Token": auth_token,
-                "UserType": user.user_type.user_type_name,
-                "UserID": user.id,
-                "UserName": user.user_name,
-                "FullName": user.full_name or user.user_name,
-                "Age": user.age,
-                "Gender": user.gender,
-                "MobileNumber": user.mobile_number
+                **auth_data,
             }, status=status.HTTP_200_OK)
         else:
             return Response({"Success": False, "message": "Invalid password or MPIN."}, status=status.HTTP_200_OK)
@@ -753,6 +770,69 @@ def update_password(request):
         return Response({"Success": True, "Message": "Password updated successfully."}, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({"Success": False, "Message": "Error updating password."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+def _build_auth_payload(user):
+    """Build signed session token and standard user session fields for web/mobile login responses."""
+    from django.core import signing
+    role_name = user.user_type.user_type_name if getattr(user, 'user_type', None) else 'Patient'
+    token_payload = {
+        "UserID": user.id,
+        "UserType": role_name,
+    }
+    return {
+        "Token": signing.dumps(token_payload),
+        "UserType": role_name,
+        "UserID": user.id,
+        "UserName": user.user_name,
+        "FullName": user.full_name or user.user_name,
+        "Age": user.age,
+        "Gender": user.gender,
+        "MobileNumber": user.mobile_number,
+    }
+
+
+@api_view(['POST'])
+@throttle_classes([AuthRateThrottle])
+@permission_classes([AllowAny])
+def set_password(request):
+    """
+    Allow an authenticated user (signing Bearer token) to set an initial password after OTP signup,
+    or update an existing password when current_password matches.
+    """
+    from django.core import signing
+    from django.contrib.auth.hashers import check_password, is_password_usable, make_password
+
+    auth_header = request.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return Response({"Success": False, "Message": "Authentication credentials were not provided."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    token = auth_header.split(' ', 1)[1].strip()
+    try:
+        user_info = signing.loads(token, max_age=86400 * 7)
+    except (signing.BadSignature, signing.SignatureExpired):
+        return Response({"Success": False, "Message": "Invalid or expired authentication token."}, status=status.HTTP_401_UNAUTHORIZED)
+
+    user_id = user_info.get('UserID')
+    user = User.objects.filter(id=user_id, is_active=True).first()
+    if not user:
+        return Response({"Success": False, "Message": "User not found or inactive."}, status=status.HTTP_404_NOT_FOUND)
+
+    new_password = str(request.data.get('new_password') or '').strip()
+    current_password = str(request.data.get('current_password') or '').strip()
+
+    if len(new_password) < 4:
+        return Response({"Success": False, "Message": "Password must be at least 4 characters."}, status=status.HTTP_400_BAD_REQUEST)
+
+    if is_password_usable(user.password):
+        if not current_password or not check_password(current_password, user.password):
+            return Response({"Success": False, "Message": "Current password is required and must match to change an existing password."}, status=status.HTTP_400_BAD_REQUEST)
+
+    user.password = make_password(new_password)
+    user.mpin = ''
+    user.save(update_fields=['password', 'mpin'])
+
+    return Response({"Success": True, "Message": "Password saved successfully for future logins."}, status=status.HTTP_200_OK)
 
 @api_view(['GET', 'POST'])
 def tracking_api(request):
@@ -913,24 +993,11 @@ def login_with_otp(request):
             except Exception as sync_err:
                 print(f"Error syncing patient records on OTP login: {sync_err}")
 
-            from django.core import signing
-            token_payload = {
-                "UserID": user.id,
-                "UserType": user.user_type.user_type_name
-            }
-            auth_token = signing.dumps(token_payload)
-
+            auth_data = _build_auth_payload(user)
             return Response({
-                "Success": True, 
+                "Success": True,
                 "message": "User has been logged in successfully.",
-                "Token": auth_token,
-                "UserType": user.user_type.user_type_name,
-                "UserID": user.id,
-                "UserName": user.user_name,
-                "FullName": user.full_name or user.user_name,
-                "Age": user.age,
-                "Gender": user.gender,
-                "MobileNumber": user.mobile_number
+                **auth_data,
             }, status=status.HTTP_200_OK)
         else:
             return Response({"Success": False, "message": "User not found."}, status=status.HTTP_200_OK)
@@ -1606,24 +1673,12 @@ def submit_technician_onboarding(request):
                 data[text_key] = strip_tags(data[text_key]).strip()
 
         # Validate uploaded photos (only safe image formats <= 10MB, randomized filenames)
-        allowed_img_exts = {'.jpg', '.jpeg', '.png', '.webp'}
         for img_field in ['photo', 'live_photo']:
             img_file = request.FILES.get(img_field)
             if img_file:
-                if img_file.size > 10 * 1024 * 1024:
-                    return Response({'Success': False, 'Message': f'{img_field} exceeds 10MB limit.'}, status=status.HTTP_400_BAD_REQUEST)
-                ext = os.path.splitext(img_file.name or '')[1].lower()
-                if not ext and hasattr(img_file, 'content_type'):
-                    ct = str(getattr(img_file, 'content_type', '')).lower()
-                    if 'jpeg' in ct or 'jpg' in ct:
-                        ext = '.jpg'
-                    elif 'png' in ct:
-                        ext = '.png'
-                    elif 'webp' in ct:
-                        ext = '.webp'
-                if ext not in allowed_img_exts:
-                    return Response({'Success': False, 'Message': f'Invalid image format for {img_field}. Allowed: JPG, PNG, WEBP.'}, status=status.HTTP_400_BAD_REQUEST)
-                img_file.name = f"{uuid.uuid4().hex}{ext}"
+                err_msg = _validate_and_rename_image_file(img_file, img_field)
+                if err_msg:
+                    return Response({'Success': False, 'Message': err_msg}, status=status.HTTP_400_BAD_REQUEST)
 
         skills_raw = data.get('skills')
         if skills_raw:
@@ -2162,6 +2217,7 @@ def admin_contact_inquiry_detail(request, id):
     updated = serializer.save(handled_by_id=admin_uid)
     return Response({'Success': True, 'Message': 'Inquiry updated successfully.', 'inquiry': ContactInquirySerializer(updated).data}, status=status.HTTP_200_OK)
 
+
     @action(detail=False, methods=['get'], url_path='available-partners')
     def available_partners(self, request):
         """
@@ -2346,3 +2402,91 @@ def admin_contact_inquiry_detail(request, id):
 
     updated = serializer.save(handled_by_id=admin_uid)
     return Response({'Success': True, 'Message': 'Inquiry updated successfully.', 'inquiry': ContactInquirySerializer(updated).data}, status=status.HTTP_200_OK)
+
+
+class ServiceProviderViewSet(viewsets.ModelViewSet):
+    """Manage Service Provider profile cards linked to existing Technician users, with image upload."""
+    queryset = ServiceProvider.objects.select_related('user', 'user__user_type').all().order_by('-created_at', '-id')
+    serializer_class = ServiceProviderSerializer
+    pagination_class = StandardResultsSetPagination
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    filter_backends = [filters.SearchFilter]
+    search_fields = ['name', 'designation', 'contact', 'user__full_name', 'user__mobile_number']
+
+    def get_queryset(self):
+        _, err_resp = _require_operations_admin(self.request)
+        if err_resp:
+            return ServiceProvider.objects.none()
+
+        qs = ServiceProvider.objects.select_related('user', 'user__user_type').all().order_by('-created_at', '-id')
+        active_param = (self.request.query_params.get('active') or '').strip().lower()
+        if active_param in ('true', '1', 'active'):
+            qs = qs.filter(active=True)
+        elif active_param in ('false', '0', 'inactive'):
+            qs = qs.filter(active=False)
+        return qs
+
+    def _prepare_provider_payload(self, request, include_image=True):
+        data = request.data.copy()
+        if include_image:
+            img_file = request.FILES.get('image')
+            if img_file:
+                err_msg = _validate_and_rename_image_file(img_file, 'image')
+                if err_msg:
+                    return None, Response({'Success': False, 'Message': err_msg}, status=status.HTTP_400_BAD_REQUEST)
+                data['image'] = img_file
+            elif isinstance(data.get('image'), str):
+                # Never accept stale string URLs back into FileField
+                data.pop('image', None)
+        return data, None
+
+    def create(self, request, *args, **kwargs):
+        _, err_resp = _require_operations_admin(request)
+        if err_resp:
+            return err_resp
+
+        data, err_resp = self._prepare_provider_payload(request)
+        if err_resp:
+            return err_resp
+
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        instance = serializer.save()
+        return Response(self.get_serializer(instance).data, status=status.HTTP_201_CREATED)
+
+    def update(self, request, *args, **kwargs):
+        _, err_resp = _require_operations_admin(request)
+        if err_resp:
+            return err_resp
+
+        partial = kwargs.pop('partial', False)
+        instance = self.get_object()
+        data, err_resp = self._prepare_provider_payload(request)
+        if err_resp:
+            return err_resp
+
+        remove_image = str(data.pop('remove_image', '') or '').strip().lower() in ('true', '1', 'yes')
+        old_image = instance.image if (data.get('image') or remove_image) else None
+
+        serializer = self.get_serializer(instance, data=data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        updated = serializer.save()
+
+        if remove_image and not data.get('image') and updated.image:
+            updated.image.delete(save=False)
+            updated.image = None
+            updated.save(update_fields=['image'])
+        elif old_image and data.get('image') and old_image.name != updated.image.name:
+            old_image.delete(save=False)
+
+        return Response(self.get_serializer(updated).data, status=status.HTTP_200_OK)
+
+    def destroy(self, request, *args, **kwargs):
+        _, err_resp = _require_operations_admin(request)
+        if err_resp:
+            return err_resp
+        instance = self.get_object()
+        if instance.image:
+            instance.image.delete(save=False)
+        instance.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)

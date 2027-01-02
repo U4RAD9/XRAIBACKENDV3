@@ -13,6 +13,7 @@ from .models import (
     TechnicianOnboarding,
     PartnerProfile,
     PartnerServiceRate,
+    ServiceProvider,
 )
 
 
@@ -42,6 +43,14 @@ class DPDPConsentLogForm(forms.ModelForm):
                 'style': 'font-family: Consolas, Monaco, monospace; font-size: 13px; line-height: 1.5; width: 100%; white-space: pre-wrap; padding: 10px; border-radius: 6px;'
             }),
         }
+
+
+@admin.register(ServiceProvider)
+class ServiceProviderAdmin(admin.ModelAdmin):
+    list_display = ('id', 'name', 'user', 'designation', 'contact', 'experience', 'active', 'created_at')
+    list_filter = ('active', 'gender')
+    search_fields = ('name', 'designation', 'contact', 'user__full_name', 'user__mobile_number')
+    ordering = ('-created_at',)
 
 
 @admin.register(User)
@@ -347,4 +356,4 @@ class PartnerServiceRateAdmin(admin.ModelAdmin):
     list_filter = ("is_active", "service_group", "partner_profile")
     search_fields = ("partner_profile__company_name", "service__service_name", "service_group__service_group_name")
 
-
+
